@@ -9,7 +9,7 @@ import {
   type GapPayload,
   type LinkRow,
 } from '../../protocol';
-import { bindingsForEvents } from '../domain/links';
+import { bindingsForEvents, deduplicateLinks } from '../domain/links';
 import { redact } from '../security/allowlist-and-redact';
 import {
   DEFAULT_PAGE_LIMIT,
@@ -322,8 +322,27 @@ CREATE INDEX IF NOT EXISTS idx_baselines_seq ON baselines(as_of_seq DESC);`);
         const start = this.pendingGap, end = new Date().toISOString();
         insert.run(`gap:capacity:${start}`,'observer','capacity','capacity','gap',null,end,'{}',JSON.stringify({from:start,to:end,reason:'capacity_pause'}),'gap','unknown',null);
       }
-      const putLink=this.db.prepare('INSERT OR IGNORE INTO links_or_bindings(link_id,from_type,from_id,to_type,to_id,relation,evidence_ref,confidence,valid_from,valid_to) VALUES(?,?,?,?,?,?,?,?,?,?)');
-      for(const l of [...bindingsForEvents(input),...links]) putLink.run(l.link_id,l.from_type,l.from_id,l.to_type,l.to_id,l.relation,l.evidence_ref,l.confidence,l.valid_from,l.valid_to);
+      const putLink = this.db.prepare(`INSERT INTO links_or_bindings(link_id,from_type,from_id,to_type,to_id,relation,evidence_ref,confidence,valid_from,valid_to)
+VALUES(?,?,?,?,?,?,?,?,?,?)
+ON CONFLICT(link_id) DO UPDATE SET
+  evidence_ref = CASE
+    WHEN excluded.evidence_ref IS NOT NULL
+      AND (links_or_bindings.evidence_ref IS NULL OR excluded.valid_from >= links_or_bindings.valid_from)
+    THEN excluded.evidence_ref
+    ELSE links_or_bindings.evidence_ref
+  END,
+  valid_from = CASE
+    WHEN excluded.valid_from < links_or_bindings.valid_from THEN excluded.valid_from
+    ELSE links_or_bindings.valid_from
+  END,
+  valid_to = CASE
+    WHEN links_or_bindings.valid_to IS NULL OR excluded.valid_to IS NULL THEN NULL
+    WHEN excluded.valid_to > links_or_bindings.valid_to THEN excluded.valid_to
+    ELSE links_or_bindings.valid_to
+  END`);
+      for (const l of deduplicateLinks([...bindingsForEvents(input), ...links])) {
+        putLink.run(l.link_id, l.from_type, l.from_id, l.to_type, l.to_id, l.relation, l.evidence_ref, l.confidence, l.valid_from, l.valid_to);
+      }
       const cp=checkpoint;
       this.db.prepare(`INSERT INTO checkpoints_and_gaps(source_instance,generation,cursor_json,last_state_hash,last_success_at,last_error_code,open_gap_since,gap_reason) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(source_instance) DO UPDATE SET generation=excluded.generation,cursor_json=excluded.cursor_json,last_state_hash=excluded.last_state_hash,last_success_at=excluded.last_success_at,last_error_code=excluded.last_error_code,open_gap_since=excluded.open_gap_since,gap_reason=excluded.gap_reason`).run(cp.source_instance,cp.generation,JSON.stringify(cp.cursor_json),cp.last_state_hash,cp.last_success_at,cp.last_error_code,cp.open_gap_since,cp.gap_reason);
       this.db.exec('COMMIT'); if(this.pendingGap){try{unlinkSync(this.gapFile);}catch{ /* duplicate-safe marker will replay */ } this.pendingGap=null;} return {inserted,mode:status.mode};
@@ -498,7 +517,10 @@ CREATE INDEX IF NOT EXISTS idx_baselines_seq ON baselines(as_of_seq DESC);`);
     };
   }
   addLink(link:LinkRow) { this.db.prepare('INSERT OR REPLACE INTO links_or_bindings(link_id,from_type,from_id,to_type,to_id,relation,evidence_ref,confidence,valid_from,valid_to) VALUES(?,?,?,?,?,?,?,?,?,?)').run(link.link_id,link.from_type,link.from_id,link.to_type,link.to_id,link.relation,link.evidence_ref,link.confidence,link.valid_from,link.valid_to); }
-  links():LinkRow[] { return this.db.prepare('SELECT * FROM links_or_bindings ORDER BY valid_from,link_id').all() as unknown as LinkRow[]; }
+  links():LinkRow[] {
+    const rows = this.db.prepare('SELECT * FROM links_or_bindings ORDER BY valid_from,link_id').all() as unknown as LinkRow[];
+    return deduplicateLinks(rows);
+  }
   checkpoints():CheckpointRow[] { const rows=this.db.prepare('SELECT * FROM checkpoints_and_gaps').all() as Record<string,unknown>[];return rows.map(r=>({...r,cursor_json:JSON.parse(String(r.cursor_json))}) as unknown as CheckpointRow); }
   checkpoint(source:string):CheckpointRow|null {const r=this.db.prepare('SELECT * FROM checkpoints_and_gaps WHERE source_instance=?').get(source) as Record<string,unknown>|undefined;return r?{...r,cursor_json:JSON.parse(String(r.cursor_json))} as unknown as CheckpointRow:null;}
   recent(limit=100):EventRow[] {const rows=this.db.prepare('SELECT * FROM events ORDER BY seq DESC LIMIT ?').all(Math.min(20000,Math.max(1,limit))) as Record<string,unknown>[];return rows.reverse().map(r=>this.parseRow(r));}

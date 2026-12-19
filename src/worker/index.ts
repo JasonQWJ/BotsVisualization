@@ -39,6 +39,7 @@ import {
 import { profileSignature, safeIdentifier, type Cursor } from './adapters/paged-sqlite';
 import { RecoveryGate } from './adapters/recovery-gate';
 import { project } from './domain/projection';
+import { linkTupleKey } from './domain/links';
 import {
   SEATS,
   SNAPSHOT_LIMIT_BYTES,
@@ -47,8 +48,10 @@ import {
   type EventRow,
   type EventsPageRequest,
   type GapPayload,
+  type GraphEdge,
   type LinkRow,
   type SeatId,
+  type SeatView,
   type Snapshot,
   type SnapshotRequest,
   type SourceHealth,
@@ -78,6 +81,9 @@ const MAX_PROFILE_BYTES = 16384;
 const MAX_MAP_ENTRIES = 128;
 const BASELINE_INTERVAL_MS = 5 * 60 * 1000;
 const SNAPSHOT_PAGE_MARGIN_BYTES = 32 * 1024;
+const MIN_EVENTS_BUDGET_BYTES = 128 * 1024;
+const MAX_UNLINKED_BUDGET_BYTES = 16 * 1024;
+const IDENTITY_DENY_RE = /(?:account|keychain|credential|oauth|auth)/i;
 const SEAT_SET = new Set<string>(SEATS);
 const ORCH_TABLE_SET = new Set<string>(ORCA_ORCHESTRATION_TABLES);
 const SDOM_TABLE_SET = new Set<string>(ORCA_SESSION_DOMAIN_TABLES);
@@ -147,6 +153,297 @@ function publish(orca: Host) {
   } catch {}
 }
 
+function collectEventEntityKeys(events: readonly EventRow[]): Set<string> {
+  const keys = new Set<string>();
+  for (const e of events) {
+    const ent = e.entity_json;
+    if (ent.project_id) keys.add(`project:${ent.project_id}`);
+    if (ent.task_id) keys.add(`task:${ent.task_id}`);
+    if (ent.item_id) keys.add(`item:${ent.item_id}`);
+    if (ent.dispatch_id) keys.add(`dispatch:${ent.dispatch_id}`);
+    if (ent.bot_id) keys.add(`bot:${ent.bot_id}`);
+    if (ent.session_id) keys.add(`session:${ent.session_id}`);
+    if (ent.agy_seat) keys.add(`seat:${ent.agy_seat}`);
+  }
+  return keys;
+}
+
+function scopeLinksForProject(
+  links: readonly LinkRow[],
+  events: readonly EventRow[],
+  projectId: string,
+): LinkRow[] {
+  const seedEventIds = new Set<string>();
+  for (const e of events) seedEventIds.add(e.event_id);
+  const seedKeys = collectEventEntityKeys(events);
+  seedKeys.add(`project:${projectId}`);
+
+  const bindingAdj = new Map<string, { nextKey: string; linkIdx: number }[]>();
+  for (let i = 0; i < links.length; i++) {
+    const l = links[i];
+    if (l.relation !== 'binding') continue;
+    if (IDENTITY_DENY_RE.test(l.from_type) || IDENTITY_DENY_RE.test(l.to_type)) continue;
+    const a = `${l.from_type}:${l.from_id}`;
+    const b = `${l.to_type}:${l.to_id}`;
+    let listA = bindingAdj.get(a);
+    if (!listA) {
+      listA = [];
+      bindingAdj.set(a, listA);
+    }
+    listA.push({ nextKey: b, linkIdx: i });
+    if (a !== b) {
+      let listB = bindingAdj.get(b);
+      if (!listB) {
+        listB = [];
+        bindingAdj.set(b, listB);
+      }
+      listB.push({ nextKey: a, linkIdx: i });
+    }
+  }
+
+  // Traverse binding edges only from non-seat seeds; treat `seat:*` as terminal sinks
+  // so multi-hop bindings for this project resolve without pulling in other projects' sessions.
+  const reachableKeys = new Set<string>(seedKeys);
+  const bfsLinkIndices = new Set<number>();
+  const nonSeatVisited = new Set<string>();
+  const queue: { key: string; depth: number }[] = [];
+  for (const k of seedKeys) {
+    if (k.startsWith('seat:')) continue;
+    nonSeatVisited.add(k);
+    queue.push({ key: k, depth: 0 });
+  }
+  let head = 0;
+  while (head < queue.length && reachableKeys.size < 2000) {
+    const cur = queue[head++];
+    if (cur.depth >= 6) continue;
+    const neighbors = bindingAdj.get(cur.key);
+    if (!neighbors) continue;
+    for (const step of neighbors) {
+      bfsLinkIndices.add(step.linkIdx);
+      reachableKeys.add(step.nextKey);
+      if (step.nextKey.startsWith('seat:')) continue;
+      if (!nonSeatVisited.has(step.nextKey)) {
+        nonSeatVisited.add(step.nextKey);
+        queue.push({ key: step.nextKey, depth: cur.depth + 1 });
+      }
+    }
+  }
+
+  const scoped: LinkRow[] = [];
+  for (let i = 0; i < links.length; i++) {
+    const l = links[i];
+    if (l.evidence_ref !== null && seedEventIds.has(l.evidence_ref)) {
+      scoped.push(l);
+      continue;
+    }
+    if (bfsLinkIndices.has(i)) {
+      scoped.push(l);
+      continue;
+    }
+    const fromKey = `${l.from_type}:${l.from_id}`;
+    const toKey = `${l.to_type}:${l.to_id}`;
+    if (l.relation === 'binding') {
+      const fromDenied = IDENTITY_DENY_RE.test(l.from_type);
+      const toDenied = IDENTITY_DENY_RE.test(l.to_type);
+      if (
+        (reachableKeys.has(fromKey) && reachableKeys.has(toKey)) ||
+        (fromDenied && !toKey.startsWith('seat:') && nonSeatVisited.has(toKey)) ||
+        (toDenied && !fromKey.startsWith('seat:') && nonSeatVisited.has(fromKey))
+      ) {
+        scoped.push(l);
+      }
+    } else if (reachableKeys.has(fromKey) && reachableKeys.has(toKey)) {
+      scoped.push(l);
+    }
+  }
+  return scoped;
+}
+
+function scoreAndBudgetLinks(
+  allLinks: readonly LinkRow[],
+  keptEvents: readonly EventRow[],
+  edges: readonly GraphEdge[],
+  seats: readonly SeatView[],
+  budgetBytes: number,
+): LinkRow[] {
+  if (allLinks.length === 0 || budgetBytes <= 0) return [];
+
+  const keptEventIds = new Set<string>();
+  for (const e of keptEvents) keptEventIds.add(e.event_id);
+  const keptEntityKeys = collectEventEntityKeys(keptEvents);
+  const activeSeats = new Set<string>();
+  for (const s of seats) {
+    if (s.state !== 'unknown') activeSeats.add(`seat:${s.id}`);
+  }
+  const edgeIds = new Set<string>();
+  for (const edge of edges) edgeIds.add(edge.id);
+
+  // Expand keptEntityKeys up to 2 hops across exact non-denied binding edges (stopping at seat:*).
+  const bindingAdj = new Map<string, string[]>();
+  for (const l of allLinks) {
+    if (l.confidence !== 'exact' || l.relation !== 'binding' || !l.evidence_ref) continue;
+    if (IDENTITY_DENY_RE.test(l.from_type) || IDENTITY_DENY_RE.test(l.to_type)) continue;
+    const a = `${l.from_type}:${l.from_id}`;
+    const b = `${l.to_type}:${l.to_id}`;
+    let listA = bindingAdj.get(a);
+    if (!listA) {
+      listA = [];
+      bindingAdj.set(a, listA);
+    }
+    listA.push(b);
+    if (a !== b) {
+      let listB = bindingAdj.get(b);
+      if (!listB) {
+        listB = [];
+        bindingAdj.set(b, listB);
+      }
+      listB.push(a);
+    }
+  }
+  const expandQueue: { key: string; depth: number }[] = [];
+  const expandedVisited = new Set<string>();
+  for (const k of keptEntityKeys) {
+    if (k.startsWith('seat:')) continue;
+    expandedVisited.add(k);
+    expandQueue.push({ key: k, depth: 0 });
+  }
+  let head = 0;
+  while (head < expandQueue.length && keptEntityKeys.size < 2000) {
+    const cur = expandQueue[head++];
+    if (cur.depth >= 2) continue;
+    const neighbors = bindingAdj.get(cur.key);
+    if (!neighbors) continue;
+    for (const next of neighbors) {
+      keptEntityKeys.add(next);
+      if (next.startsWith('seat:')) continue;
+      if (!expandedVisited.has(next)) {
+        expandedVisited.add(next);
+        expandQueue.push({ key: next, depth: cur.depth + 1 });
+      }
+    }
+  }
+
+  const scored = allLinks.map(link => {
+    let score = 0;
+    if (link.confidence === 'exact') score += 100;
+    else if (link.confidence === 'inferred') score += 20;
+    if (link.evidence_ref && keptEventIds.has(link.evidence_ref)) score += 80;
+    if (edgeIds.has(link.link_id)) score += 70;
+    const fromKey = `${link.from_type}:${link.from_id}`;
+    const toKey = `${link.to_type}:${link.to_id}`;
+    const fromSeat = link.from_type === 'seat';
+    const toSeat = link.to_type === 'seat';
+    const fromInKept = keptEntityKeys.has(fromKey);
+    const toInKept = keptEntityKeys.has(toKey);
+    if (
+      link.confidence === 'exact' &&
+      link.relation === 'binding' &&
+      Boolean(link.evidence_ref) &&
+      (fromSeat || toSeat)
+    ) {
+      score += 60;
+    }
+    if (fromInKept && toInKept) score += 50;
+    else if (fromInKept || toInKept) score += 25;
+    if (link.relation === 'binding') score += 30;
+    else if (link.relation === 'dependency' || link.relation === 'message') score += 15;
+    if (activeSeats.has(fromKey) || activeSeats.has(toKey)) score += 20;
+    return { link, score };
+  });
+
+  scored.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    if (a.link.valid_from !== b.link.valid_from) {
+      return a.link.valid_from > b.link.valid_from ? -1 : 1;
+    }
+    return a.link.link_id < b.link.link_id ? -1 : a.link.link_id > b.link.link_id ? 1 : 0;
+  });
+
+  const kept: LinkRow[] = [];
+  let usedBytes = 0;
+  for (const item of scored) {
+    const remaining = budgetBytes - usedBytes;
+    if (remaining < 80) break;
+    const entryBytes = Buffer.byteLength(JSON.stringify(item.link), 'utf8');
+    const added = kept.length === 0 ? entryBytes : 1 + entryBytes;
+    if (usedBytes + added > budgetBytes) continue;
+    kept.push(item.link);
+    usedBytes += added;
+  }
+
+  kept.sort((a, b) =>
+    a.valid_from < b.valid_from
+      ? -1
+      : a.valid_from > b.valid_from
+        ? 1
+        : a.link_id < b.link_id
+          ? -1
+          : a.link_id > b.link_id
+            ? 1
+            : 0,
+  );
+  return kept;
+}
+
+function packEvents(
+  events: readonly EventRow[],
+  keepMode: 'tail' | 'head',
+  budgetBytes: number,
+): EventRow[] {
+  if (events.length === 0 || budgetBytes <= 0) return [];
+  const kept: EventRow[] = [];
+  let usedBytes = 0;
+  if (keepMode === 'tail') {
+    for (let i = events.length - 1; i >= 0; i--) {
+      const ev = events[i];
+      const evBytes = Buffer.byteLength(JSON.stringify(ev), 'utf8');
+      const next = kept.length === 0 ? evBytes : usedBytes + 1 + evBytes;
+      if (next > budgetBytes) break;
+      kept.push(ev);
+      usedBytes = next;
+    }
+    kept.reverse();
+  } else {
+    for (let i = 0; i < events.length; i++) {
+      const ev = events[i];
+      const evBytes = Buffer.byteLength(JSON.stringify(ev), 'utf8');
+      const next = kept.length === 0 ? evBytes : usedBytes + 1 + evBytes;
+      if (next > budgetBytes) break;
+      kept.push(ev);
+      usedBytes = next;
+    }
+  }
+  return kept;
+}
+
+function packUnlinked(
+  unlinked: readonly { event_id: string; reason: string }[],
+  keptEvents: readonly EventRow[],
+  budgetBytes: number,
+): { event_id: string; reason: string }[] {
+  if (unlinked.length === 0 || budgetBytes <= 0) return [];
+  const keptEventIds = new Set<string>();
+  for (const e of keptEvents) keptEventIds.add(e.event_id);
+  const preferred: { event_id: string; reason: string }[] = [];
+  const rest: { event_id: string; reason: string }[] = [];
+  for (let i = unlinked.length - 1; i >= 0; i--) {
+    const entry = unlinked[i];
+    if (keptEventIds.has(entry.event_id)) preferred.push(entry);
+    else rest.push(entry);
+  }
+  const ordered = [...preferred, ...rest];
+  const kept: { event_id: string; reason: string }[] = [];
+  let usedBytes = 0;
+  for (const entry of ordered) {
+    const entryBytes = Buffer.byteLength(JSON.stringify(entry), 'utf8');
+    const next = kept.length === 0 ? entryBytes : usedBytes + 1 + entryBytes;
+    if (next > budgetBytes) continue;
+    kept.push(entry);
+    usedBytes = next;
+  }
+  return kept;
+}
+
 function fitSnapshotEvents(
   projected: Snapshot,
   openGaps: GapPayload[],
@@ -175,74 +472,153 @@ function fitSnapshotEvents(
     return assertSnapshotSize(full);
   }
 
+  // `false` is 1 byte longer than `true` in JSON, so using `false` + worstCursor gives a strict upper bound.
   const worstCursor = resetRequired
     ? null
     : encodeEventCursor(Number.MAX_SAFE_INTEGER, projectFilter ?? undefined);
-  const baseObj: Snapshot = {
+  const allLinks = projected.links ?? [];
+  const allUnlinked = projected.unlinked ?? [];
+  const eventsArrayBytes = Math.max(
+    0,
+    Buffer.byteLength(JSON.stringify(projected.events), 'utf8') - 2,
+  );
+
+  // Case A: full links & unlinked fit while still leaving healthy headroom for events.
+  const baseWithFullLinks: Snapshot = {
     ...projected,
     events: [],
     open_gaps: openGaps,
     next_cursor: worstCursor,
-    has_more: true,
+    has_more: false,
     reset_required: resetRequired,
   };
+  const baseFullBytes = Buffer.byteLength(JSON.stringify(baseWithFullLinks), 'utf8');
+  const minWantedEventsBytes = Math.min(eventsArrayBytes, MIN_EVENTS_BUDGET_BYTES);
   if (
-    baseObj.unlinked &&
-    baseObj.unlinked.length > 0 &&
-    Buffer.byteLength(JSON.stringify(baseObj), 'utf8') > SNAPSHOT_LIMIT_BYTES
+    baseFullBytes <= SNAPSHOT_LIMIT_BYTES &&
+    (projected.events.length === 0 || SNAPSHOT_LIMIT_BYTES - baseFullBytes >= minWantedEventsBytes)
   ) {
-    const emptyUnlinkedBytes = Buffer.byteLength(
-      JSON.stringify({ ...baseObj, unlinked: [] }),
-      'utf8',
-    );
-    const unlinkedBudget = Math.max(0, SNAPSHOT_LIMIT_BYTES - emptyUnlinkedBytes);
-    const keptUnlinked: NonNullable<Snapshot['unlinked']> = [];
-    let unlinkedBytes = 0;
-    for (let i = baseObj.unlinked.length - 1; i >= 0; i--) {
-      const entry = baseObj.unlinked[i];
-      const entryBytes = Buffer.byteLength(JSON.stringify(entry), 'utf8');
-      const next = keptUnlinked.length === 0 ? entryBytes : unlinkedBytes + 1 + entryBytes;
-      if (next > unlinkedBudget) break;
-      keptUnlinked.push(entry);
-      unlinkedBytes = next;
-    }
-    baseObj.unlinked = keptUnlinked.reverse();
+    const budget = Math.max(0, SNAPSHOT_LIMIT_BYTES - baseFullBytes);
+    const keptEvents = packEvents(projected.events, keepMode, budget);
+    const hasMore = keptEvents.length < projected.events.length ? true : initialHasMore;
+    return assertSnapshotSize({
+      ...baseWithFullLinks,
+      events: keptEvents,
+      next_cursor: encodeNextCursor(keptEvents),
+      has_more: hasMore,
+      reset_required: resetRequired,
+    });
   }
 
-  const baseBytes = Buffer.byteLength(JSON.stringify(baseObj), 'utf8');
-  const budget = Math.max(0, SNAPSHOT_LIMIT_BYTES - baseBytes);
-  const kept: EventRow[] = [];
-  let usedBytes = 0;
-
-  if (keepMode === 'tail') {
-    for (let i = projected.events.length - 1; i >= 0; i--) {
-      const ev = projected.events[i];
-      const evBytes = Buffer.byteLength(JSON.stringify(ev), 'utf8');
-      const next = kept.length === 0 ? evBytes : usedBytes + 1 + evBytes;
-      if (next > budget) break;
-      kept.push(ev);
-      usedBytes = next;
-    }
-    kept.reverse();
-  } else {
-    for (let i = 0; i < projected.events.length; i++) {
-      const ev = projected.events[i];
-      const evBytes = Buffer.byteLength(JSON.stringify(ev), 'utf8');
-      const next = kept.length === 0 ? evBytes : usedBytes + 1 + evBytes;
-      if (next > budget) break;
-      kept.push(ev);
-      usedBytes = next;
-    }
-  }
-
-  const bounded: Snapshot = {
-    ...baseObj,
-    events: kept,
-    next_cursor: encodeNextCursor(kept),
-    has_more: true,
+  // Case B: links/unlinked/skeleton would overflow or starve events.
+  const skeleton: Snapshot = {
+    ...projected,
+    events: [],
+    links: [],
+    unlinked: [],
+    open_gaps: [...openGaps],
+    next_cursor: worstCursor,
+    has_more: false,
     reset_required: resetRequired,
   };
-  return assertSnapshotSize(bounded);
+  const skeletonLimit = SNAPSHOT_LIMIT_BYTES - MAX_UNLINKED_BUDGET_BYTES;
+  if (Buffer.byteLength(JSON.stringify(skeleton), 'utf8') > skeletonLimit && skeleton.edges.length > 0) {
+    const orderedEdges = [
+      ...skeleton.edges.filter(e => e.confidence === 'exact').reverse(),
+      ...skeleton.edges.filter(e => e.confidence !== 'exact').reverse(),
+    ];
+    const emptyEdgesBytes = Buffer.byteLength(JSON.stringify({ ...skeleton, edges: [] }), 'utf8');
+    const edgeBudget = Math.max(0, skeletonLimit - emptyEdgesBytes);
+    const keptEdges: GraphEdge[] = [];
+    let used = 0;
+    for (const edge of orderedEdges) {
+      const b = Buffer.byteLength(JSON.stringify(edge), 'utf8');
+      const next = keptEdges.length === 0 ? b : used + 1 + b;
+      if (next > edgeBudget) continue;
+      keptEdges.push(edge);
+      used = next;
+    }
+    skeleton.edges = keptEdges.reverse();
+  }
+  if (Buffer.byteLength(JSON.stringify(skeleton), 'utf8') > skeletonLimit && skeleton.nodes.length > 0) {
+    const priorityNodes = skeleton.nodes.filter(n => n.kind === 'seat' || n.kind === 'project');
+    const otherNodes = skeleton.nodes.filter(n => n.kind !== 'seat' && n.kind !== 'project');
+    const orderedNodes = [...priorityNodes, ...otherNodes];
+    const emptyNodesBytes = Buffer.byteLength(JSON.stringify({ ...skeleton, nodes: [] }), 'utf8');
+    const nodeBudget = Math.max(0, skeletonLimit - emptyNodesBytes);
+    const keptNodes = [];
+    let used = 0;
+    for (const node of orderedNodes) {
+      const b = Buffer.byteLength(JSON.stringify(node), 'utf8');
+      const next = keptNodes.length === 0 ? b : used + 1 + b;
+      if (next > nodeBudget) continue;
+      keptNodes.push(node);
+      used = next;
+    }
+    skeleton.nodes = keptNodes;
+  }
+  if (
+    Buffer.byteLength(JSON.stringify(skeleton), 'utf8') > skeletonLimit &&
+    skeleton.open_gaps &&
+    skeleton.open_gaps.length > 0
+  ) {
+    const emptyGapsBytes = Buffer.byteLength(JSON.stringify({ ...skeleton, open_gaps: [] }), 'utf8');
+    const gapBudget = Math.max(0, skeletonLimit - emptyGapsBytes);
+    const keptGaps: GapPayload[] = [];
+    let used = 0;
+    for (let i = skeleton.open_gaps.length - 1; i >= 0; i--) {
+      const gap = skeleton.open_gaps[i];
+      const b = Buffer.byteLength(JSON.stringify(gap), 'utf8');
+      const next = keptGaps.length === 0 ? b : used + 1 + b;
+      if (next > gapBudget) break;
+      keptGaps.push(gap);
+      used = next;
+    }
+    skeleton.open_gaps = keptGaps.reverse();
+  }
+
+  const skeletonBytes = Buffer.byteLength(JSON.stringify(skeleton), 'utf8');
+  const avail = Math.max(0, SNAPSHOT_LIMIT_BYTES - skeletonBytes);
+  const eventsBudget =
+    projected.events.length === 0
+      ? 0
+      : allLinks.length === 0 && allUnlinked.length === 0
+        ? avail
+        : Math.min(
+            eventsArrayBytes,
+            Math.max(Math.min(MIN_EVENTS_BUDGET_BYTES, Math.floor(avail * 0.5)), Math.floor(avail * 0.45)),
+          );
+  const keptEvents = packEvents(projected.events, keepMode, eventsBudget);
+  const afterEventsBytes = Buffer.byteLength(
+    JSON.stringify({ ...skeleton, events: keptEvents }),
+    'utf8',
+  );
+  const remAfterEvents = Math.max(0, SNAPSHOT_LIMIT_BYTES - afterEventsBytes);
+  const unlinkedFullBytes =
+    allUnlinked.length === 0 ? 0 : Math.max(0, Buffer.byteLength(JSON.stringify(allUnlinked), 'utf8') - 2);
+  const unlinkedReserve =
+    allUnlinked.length === 0
+      ? 0
+      : Math.min(unlinkedFullBytes, Math.floor(remAfterEvents * 0.1), MAX_UNLINKED_BUDGET_BYTES);
+  const linksBudget = Math.max(0, remAfterEvents - unlinkedReserve);
+  const keptLinks = scoreAndBudgetLinks(allLinks, keptEvents, skeleton.edges, skeleton.seats, linksBudget);
+  const afterLinksBytes = Buffer.byteLength(
+    JSON.stringify({ ...skeleton, events: keptEvents, links: keptLinks }),
+    'utf8',
+  );
+  const unlinkedBudget = Math.max(0, SNAPSHOT_LIMIT_BYTES - afterLinksBytes);
+  const keptUnlinked = packUnlinked(allUnlinked, keptEvents, unlinkedBudget);
+  const hasMore = keptEvents.length < projected.events.length ? true : initialHasMore;
+
+  return assertSnapshotSize({
+    ...skeleton,
+    events: keptEvents,
+    links: keptLinks,
+    unlinked: keptUnlinked,
+    next_cursor: encodeNextCursor(keptEvents),
+    has_more: hasMore,
+    reset_required: resetRequired,
+  });
 }
 
 export function buildSnapshot(
@@ -273,7 +649,10 @@ export function buildSnapshot(
       includeGaps: true,
       maxBytes: SNAPSHOT_LIMIT_BYTES - SNAPSHOT_PAGE_MARGIN_BYTES,
     });
-    const projected = project(page.events, links, sources, at, snapshotVersion);
+    const scopedLinks = projectFilter
+      ? scopeLinksForProject(links, page.events, projectFilter)
+      : links;
+    const projected = project(page.events, scopedLinks, sources, at, snapshotVersion);
     const fallbackSeq = page.nextCursor ? null : (input?.after_seq ?? null);
     return fitSnapshotEvents(
       projected,
@@ -290,7 +669,10 @@ export function buildSnapshot(
   const events = projectFilter
     ? rawEvents.filter(e => e.entity_json.project_id === projectFilter || e.type === 'gap')
     : rawEvents;
-  const projected = project(events, links, sources, at, snapshotVersion);
+  const scopedLinks = projectFilter
+    ? scopeLinksForProject(links, events, projectFilter)
+    : links;
+  const projected = project(events, scopedLinks, sources, at, snapshotVersion);
   const bounds = eventStore?.seqBounds() ?? { minSeq: null, maxSeq: null, prunedThroughSeq: 0 };
   const truncatedByRecentCap =
     rawEvents.length === 1500 &&
@@ -657,7 +1039,7 @@ async function scanOne(
       'links' in result
         ? result.links.map(l => ({
             ...l,
-            link_id: `g${generation}:${l.link_id}`,
+            link_id: linkTupleKey(l),
             evidence_ref: l.evidence_ref ? `g${generation}:${l.evidence_ref}` : null,
           }))
         : [];
