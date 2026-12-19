@@ -14,6 +14,18 @@ declare global {
   }
 }
 
+export interface SeqRange {
+  fromSeq: number;
+  toSeq: number;
+}
+
+export interface PendingSeqHole {
+  fromSeq: number;
+  toSeq: number;
+  fromIso: string;
+  toIso: string;
+}
+
 const SAFE_PROJECT_RE = /^[\w.:-]{1,160}$/;
 const DEFAULT_EVENTS_PAGE_LIMIT = 250;
 const MAX_RETAINED_EVENTS = 20_000;
@@ -21,6 +33,14 @@ const UNSUPPORTED_IPC_RE = /unhandled|not registered|unknown|unsupported|no hand
 
 function isGapLike(row: EventRow): boolean {
   return row.evidence_type === 'gap' || row.type === 'gap';
+}
+
+function hasValidSeq(row: EventRow): row is EventRow & { seq: number } {
+  return typeof row.seq === 'number' && Number.isSafeInteger(row.seq) && row.seq > 0;
+}
+
+function isPositiveSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 }
 
 function compareEvents(a: EventRow, b: EventRow): number {
@@ -38,19 +58,19 @@ export function mergeEventRows(existing: EventRow[], incoming: EventRow[]): Even
 
   for (const row of existing) {
     if (!row || typeof row.event_id !== 'string') continue;
-    const hasSeq = typeof row.seq === 'number' && Number.isFinite(row.seq);
-    if (seenIds.has(row.event_id) || (hasSeq && seenSeqs.has(row.seq!))) continue;
+    const validSeq = hasValidSeq(row);
+    if (seenIds.has(row.event_id) || (validSeq && seenSeqs.has(row.seq))) continue;
     seenIds.add(row.event_id);
-    if (hasSeq) seenSeqs.add(row.seq!);
+    if (validSeq) seenSeqs.add(row.seq);
     merged.push(row);
   }
 
   for (const row of incoming) {
     if (!row || typeof row.event_id !== 'string') continue;
-    const hasSeq = typeof row.seq === 'number' && Number.isFinite(row.seq);
-    if (seenIds.has(row.event_id) || (hasSeq && seenSeqs.has(row.seq!))) continue;
+    const validSeq = hasValidSeq(row);
+    if (seenIds.has(row.event_id) || (validSeq && seenSeqs.has(row.seq))) continue;
     seenIds.add(row.event_id);
-    if (hasSeq) seenSeqs.add(row.seq!);
+    if (validSeq) seenSeqs.add(row.seq);
     merged.push(row);
   }
 
@@ -77,12 +97,61 @@ function computeSeqBounds(events: EventRow[]): { minSeq: number | null; maxSeq: 
   let minSeq: number | null = null;
   let maxSeq: number | null = null;
   for (const event of events) {
-    if (typeof event.seq === 'number' && Number.isSafeInteger(event.seq) && event.seq > 0) {
+    if (hasValidSeq(event)) {
       if (minSeq === null || event.seq < minSeq) minSeq = event.seq;
       if (maxSeq === null || event.seq > maxSeq) maxSeq = event.seq;
     }
   }
   return { minSeq, maxSeq };
+}
+
+function collectRetentionRanges(events: EventRow[]): {
+  ranges: SeqRange[];
+  prunedThroughSeq: number;
+} {
+  const raw: SeqRange[] = [];
+  let prunedThroughSeq = 0;
+  for (const event of events) {
+    if (!isGapLike(event)) continue;
+    const payload = event.payload_redacted ?? {};
+    if (payload.reason === 'pagination_unloaded') continue;
+    const first = payload.first_seq;
+    const last = payload.last_seq;
+    if (isPositiveSafeInt(first) && isPositiveSafeInt(last)) {
+      const fromSeq = Math.min(first, last);
+      const toSeq = Math.max(first, last);
+      raw.push({ fromSeq, toSeq });
+      if (payload.reason === 'retention_trim' && toSeq > prunedThroughSeq) {
+        prunedThroughSeq = toSeq;
+      }
+    } else if (payload.reason === 'retention_trim' && isPositiveSafeInt(last) && last > prunedThroughSeq) {
+      prunedThroughSeq = last;
+    }
+  }
+  raw.sort((a, b) => a.fromSeq - b.fromSeq || a.toSeq - b.toSeq);
+  const merged: SeqRange[] = [];
+  for (const r of raw) {
+    const prev = merged.at(-1);
+    if (prev && r.fromSeq <= prev.toSeq + 1) {
+      prev.toSeq = Math.max(prev.toSeq, r.toSeq);
+    } else {
+      merged.push({ ...r });
+    }
+  }
+  return { ranges: merged, prunedThroughSeq };
+}
+
+function isSeqRangeCovered(fromSeq: number, toSeq: number, ranges: SeqRange[]): boolean {
+  if (fromSeq > toSeq) return true;
+  return ranges.some(r => r.fromSeq <= fromSeq && r.toSeq >= toSeq);
+}
+
+function isPreWindowCovered(events: EventRow[]): boolean {
+  const bounds = computeSeqBounds(events);
+  if (bounds.minSeq === null || bounds.minSeq <= 1) return true;
+  const { ranges, prunedThroughSeq } = collectRetentionRanges(events);
+  if (bounds.minSeq <= prunedThroughSeq + 1) return true;
+  return isSeqRangeCovered(1, bounds.minSeq - 1, ranges);
 }
 
 function extractProjects(
@@ -132,7 +201,16 @@ interface CockpitState {
   error: string | null;
   busy: boolean;
   loadingMore: boolean;
-  pageCursor: string | null;
+  // Historical backfill state (decoupled from forward tail polling)
+  backfillCursor: string | null;
+  backfillTargetSeq: number | null;
+  backfillLoadedSeq: number | null;
+  backfillComplete: boolean;
+  pendingSeqHole: PendingSeqHole | null;
+  // Forward tail polling state
+  tailCursor: string | null;
+  tailCursorSeq: number | null;
+  tailHasMore: boolean;
   cursorProjectId: string | undefined;
   lastSeq: number | null;
   hasMoreEvents: boolean;
@@ -159,7 +237,14 @@ export const useCockpit = create<CockpitState>((set, get) => ({
   error: null,
   busy: false,
   loadingMore: false,
-  pageCursor: null,
+  backfillCursor: null,
+  backfillTargetSeq: null,
+  backfillLoadedSeq: null,
+  backfillComplete: true,
+  pendingSeqHole: null,
+  tailCursor: null,
+  tailCursorSeq: null,
+  tailHasMore: false,
   cursorProjectId: undefined,
   lastSeq: null,
   hasMoreEvents: false,
@@ -178,7 +263,14 @@ export const useCockpit = create<CockpitState>((set, get) => ({
     }
     set({
       serverProjectId: normalized.value ?? '',
-      pageCursor: null,
+      backfillCursor: null,
+      backfillTargetSeq: null,
+      backfillLoadedSeq: null,
+      backfillComplete: true,
+      pendingSeqHole: null,
+      tailCursor: null,
+      tailCursorSeq: null,
+      tailHasMore: false,
       cursorProjectId: undefined,
       lastSeq: null,
       paginationNotice: null,
@@ -196,7 +288,14 @@ export const useCockpit = create<CockpitState>((set, get) => ({
         set(state => ({
           snapshot: snap,
           error: null,
-          pageCursor: null,
+          backfillCursor: null,
+          backfillTargetSeq: null,
+          backfillLoadedSeq: null,
+          backfillComplete: true,
+          pendingSeqHole: null,
+          tailCursor: null,
+          tailCursorSeq: null,
+          tailHasMore: false,
           cursorProjectId: undefined,
           lastSeq: bounds.maxSeq,
           hasMoreEvents: false,
@@ -227,10 +326,10 @@ export const useCockpit = create<CockpitState>((set, get) => ({
       )) as IpcRequests['snapshot.get']['output'];
 
       const state = get();
-      const scopeChanged =
-        (state.serverProjectId || undefined) !== effectiveProjectId;
+      const scopeChanged = (state.serverProjectId || undefined) !== effectiveProjectId;
       const resetRequired = data.reset_required === true;
-      const shouldReplace = resetRequired || Boolean(opts?.resetHistory) || scopeChanged;
+      const isInitial = state.snapshot === null;
+      const shouldReplace = isInitial || resetRequired || Boolean(opts?.resetHistory) || scopeChanged;
       const incomingEvents = Array.isArray(data.events) ? data.events : [];
       const existingEvents =
         !shouldReplace && state.snapshot?.events ? state.snapshot.events : [];
@@ -238,19 +337,73 @@ export const useCockpit = create<CockpitState>((set, get) => ({
         ? mergeEventRows([], incomingEvents)
         : mergeEventRows(existingEvents, incomingEvents);
 
-      const bounds = computeSeqBounds(mergedEvents);
-      const nextCursor =
-        data.next_cursor !== undefined && data.next_cursor !== null
-          ? data.next_cursor
-          : shouldReplace
-            ? null
-            : state.cursorProjectId === effectiveProjectId
-              ? state.pageCursor
-              : null;
-      const nextHasMore =
-        Boolean(data.has_more) ||
-        (bounds.minSeq !== null && bounds.minSeq > 1) ||
-        (!shouldReplace && state.hasMoreEvents);
+      const incomingBounds = computeSeqBounds(incomingEvents);
+      const mergedBounds = computeSeqBounds(mergedEvents);
+
+      let nextBackfillCursor: string | null;
+      let nextBackfillTargetSeq: number | null;
+      let nextBackfillLoadedSeq: number | null;
+      let nextBackfillComplete: boolean;
+      let nextPendingSeqHole: PendingSeqHole | null;
+      let nextTailCursor: string | null;
+      let nextTailCursorSeq: number | null;
+      let nextTailHasMore: boolean;
+
+      if (shouldReplace) {
+        const preCovered = isPreWindowCovered(mergedEvents);
+        nextBackfillComplete = preCovered;
+        nextBackfillCursor = null;
+        nextBackfillLoadedSeq = null;
+        nextBackfillTargetSeq = preCovered ? null : mergedBounds.minSeq;
+        nextPendingSeqHole = null;
+        nextTailCursor = data.next_cursor ?? null;
+        nextTailCursorSeq = data.next_cursor ? mergedBounds.maxSeq : null;
+        nextTailHasMore = Boolean(data.has_more);
+      } else {
+        // Keep mid-backfill state intact; never falsely mark complete just because minSeq became 1.
+        const { ranges, prunedThroughSeq } = collectRetentionRanges(mergedEvents);
+        const targetSeq = state.backfillTargetSeq ?? mergedBounds.minSeq;
+        const retentionCoversTarget =
+          targetSeq !== null &&
+          (targetSeq <= prunedThroughSeq + 1 || isSeqRangeCovered(1, targetSeq - 1, ranges));
+        const loadedClosesTarget =
+          targetSeq !== null &&
+          state.backfillLoadedSeq !== null &&
+          (state.backfillLoadedSeq >= targetSeq - 1 ||
+            isSeqRangeCovered(state.backfillLoadedSeq + 1, targetSeq - 1, ranges));
+
+        nextBackfillComplete = state.backfillComplete || retentionCoversTarget || loadedClosesTarget;
+        nextBackfillCursor = nextBackfillComplete ? null : state.backfillCursor;
+        nextBackfillLoadedSeq = nextBackfillComplete ? null : state.backfillLoadedSeq;
+        nextBackfillTargetSeq = nextBackfillComplete ? null : targetSeq;
+        nextPendingSeqHole = nextBackfillComplete ? null : state.pendingSeqHole;
+
+        // Never overwrite or regress an already-advanced forward pagination cursor.
+        const hasTailCursor = state.tailCursor !== null && state.tailCursorSeq !== null;
+        const keepAdvancedTail =
+          hasTailCursor &&
+          (incomingBounds.maxSeq === null || state.tailCursorSeq! > incomingBounds.maxSeq);
+        const sameTailSeq =
+          hasTailCursor &&
+          incomingBounds.maxSeq !== null &&
+          state.tailCursorSeq === incomingBounds.maxSeq;
+
+        if (keepAdvancedTail) {
+          nextTailCursor = state.tailCursor;
+          nextTailCursorSeq = state.tailCursorSeq;
+          nextTailHasMore = state.tailHasMore;
+        } else if (sameTailSeq) {
+          nextTailCursor = state.tailCursor;
+          nextTailCursorSeq = state.tailCursorSeq;
+          nextTailHasMore = state.tailHasMore || Boolean(data.has_more);
+        } else {
+          nextTailCursor = data.next_cursor ?? state.tailCursor;
+          nextTailCursorSeq = data.next_cursor ? incomingBounds.maxSeq : state.tailCursorSeq;
+          nextTailHasMore = Boolean(data.has_more);
+        }
+      }
+
+      const nextHasMore = !nextBackfillComplete || nextTailHasMore;
       const nextResetNotice = resetRequired
         ? '检测到事件仓保留期裁剪或序号重置（reset_required），已重同步至最新快照基线。'
         : opts?.preserveResetNotice
@@ -261,14 +414,21 @@ export const useCockpit = create<CockpitState>((set, get) => ({
         snapshot: {
           ...data,
           events: mergedEvents,
-          next_cursor: nextCursor,
+          next_cursor: nextTailCursor,
           has_more: nextHasMore,
           reset_required: resetRequired,
         },
         error: null,
-        pageCursor: nextCursor,
-        cursorProjectId: nextCursor !== null ? effectiveProjectId : shouldReplace ? undefined : state.cursorProjectId,
-        lastSeq: bounds.maxSeq,
+        backfillCursor: nextBackfillCursor,
+        backfillTargetSeq: nextBackfillTargetSeq,
+        backfillLoadedSeq: nextBackfillLoadedSeq,
+        backfillComplete: nextBackfillComplete,
+        pendingSeqHole: nextPendingSeqHole,
+        tailCursor: nextTailCursor,
+        tailCursorSeq: nextTailCursorSeq,
+        tailHasMore: nextTailHasMore,
+        cursorProjectId: effectiveProjectId,
+        lastSeq: mergedBounds.maxSeq,
         hasMoreEvents: nextHasMore,
         resetNotice: nextResetNotice,
         serverProjectId: effectiveProjectId ?? '',
@@ -306,12 +466,19 @@ export const useCockpit = create<CockpitState>((set, get) => ({
       const currentEvents = current.snapshot?.events ?? [];
       const bounds = computeSeqBounds(currentEvents);
       const baseProject = effectiveProjectId ? { project_id: effectiveProjectId } : {};
+      const sameCursorScope = current.cursorProjectId === effectiveProjectId;
+      const isBackfill = !current.backfillComplete;
+
       // Never send both cursor and after_seq together so the worker never rejects a mismatch.
       let reqInput: IpcRequests['events.page']['input'];
-      if (current.pageCursor && current.cursorProjectId === effectiveProjectId) {
-        reqInput = { ...baseProject, cursor: current.pageCursor, limit };
-      } else if (bounds.minSeq !== null && bounds.minSeq > 1) {
-        reqInput = { ...baseProject, after_seq: 0, limit };
+      if (isBackfill) {
+        if (sameCursorScope && current.backfillCursor) {
+          reqInput = { ...baseProject, cursor: current.backfillCursor, limit };
+        } else {
+          reqInput = { ...baseProject, after_seq: 0, limit };
+        }
+      } else if (sameCursorScope && current.tailCursor) {
+        reqInput = { ...baseProject, cursor: current.tailCursor, limit };
       } else {
         reqInput = { ...baseProject, after_seq: current.lastSeq ?? bounds.maxSeq ?? 0, limit };
       }
@@ -326,7 +493,14 @@ export const useCockpit = create<CockpitState>((set, get) => ({
         const notice =
           '历史分页游标跨越保留裁剪或序号重置边界（reset_required），已自动刷新基线快照并合并裁剪缺口。';
         set({
-          pageCursor: null,
+          backfillCursor: null,
+          backfillTargetSeq: null,
+          backfillLoadedSeq: null,
+          backfillComplete: true,
+          pendingSeqHole: null,
+          tailCursor: null,
+          tailCursorSeq: null,
+          tailHasMore: false,
           cursorProjectId: undefined,
           resetNotice: notice,
           paginationSupported: true,
@@ -342,19 +516,29 @@ export const useCockpit = create<CockpitState>((set, get) => ({
           )) as IpcRequests['snapshot.get']['output'];
           const merged = mergeEventRows(Array.isArray(fresh.events) ? fresh.events : [], pageEvents);
           const mergedBounds = computeSeqBounds(merged);
+          const preCovered = isPreWindowCovered(merged);
+          const freshTailHasMore = Boolean(fresh.has_more);
+          const nextHasMore = !preCovered || freshTailHasMore;
           set(state => ({
             snapshot: {
               ...fresh,
               events: merged,
               next_cursor: fresh.next_cursor ?? null,
-              has_more: Boolean(fresh.has_more),
+              has_more: nextHasMore,
               reset_required: true,
             },
             error: null,
-            pageCursor: fresh.next_cursor ?? null,
-            cursorProjectId: fresh.next_cursor ? effectiveProjectId : undefined,
+            backfillCursor: null,
+            backfillTargetSeq: preCovered ? null : mergedBounds.minSeq,
+            backfillLoadedSeq: null,
+            backfillComplete: preCovered,
+            pendingSeqHole: null,
+            tailCursor: fresh.next_cursor ?? null,
+            tailCursorSeq: fresh.next_cursor ? mergedBounds.maxSeq : null,
+            tailHasMore: freshTailHasMore,
+            cursorProjectId: effectiveProjectId,
             lastSeq: mergedBounds.maxSeq,
-            hasMoreEvents: Boolean(fresh.has_more) || (mergedBounds.minSeq !== null && mergedBounds.minSeq > 1),
+            hasMoreEvents: nextHasMore,
             paginationNotice: '已因 reset_required 重同步快照基线',
             resetNotice: notice,
             knownProjects: extractProjects(fresh, merged, state.knownProjects),
@@ -364,11 +548,16 @@ export const useCockpit = create<CockpitState>((set, get) => ({
             const merged = state.snapshot
               ? mergeEventRows(state.snapshot.events, pageEvents)
               : pageEvents;
+            const mergedBounds = computeSeqBounds(merged);
+            const preCovered = isPreWindowCovered(merged);
+            const nextHasMore = !preCovered || Boolean(res.has_more);
             return {
               snapshot: state.snapshot
-                ? { ...state.snapshot, events: merged, reset_required: true }
+                ? { ...state.snapshot, events: merged, has_more: nextHasMore, reset_required: true }
                 : state.snapshot,
-              hasMoreEvents: Boolean(res.has_more),
+              backfillComplete: preCovered,
+              backfillTargetSeq: preCovered ? null : mergedBounds.minSeq,
+              hasMoreEvents: nextHasMore,
               paginationNotice: `基线刷新失败：${String(refreshErr)}`,
               resetNotice: notice,
             };
@@ -382,37 +571,99 @@ export const useCockpit = create<CockpitState>((set, get) => ({
       const baseEvents = latestSnap?.events ?? [];
       const merged = mergeEventRows(baseEvents, pageEvents);
       const addedCount = merged.length - baseEvents.length;
+      const pageBounds = computeSeqBounds(pageEvents);
       const mergedBounds = computeSeqBounds(merged);
-      const nextLastSeq =
-        typeof res?.last_seq === 'number' && Number.isSafeInteger(res.last_seq)
-          ? res.last_seq
-          : mergedBounds.maxSeq;
-      const nextCursor = res?.next_cursor ?? null;
-      const hasMore = Boolean(res?.has_more);
+      const pageMaxSeq = isPositiveSafeInt(res?.last_seq) ? res.last_seq : pageBounds.maxSeq;
 
-      set({
-        snapshot: latestSnap
-          ? {
-              ...latestSnap,
-              events: merged,
-              next_cursor: nextCursor,
-              has_more: hasMore,
-              reset_required: false,
-            }
-          : null,
-        pageCursor: nextCursor,
-        cursorProjectId: effectiveProjectId,
-        lastSeq: nextLastSeq,
-        hasMoreEvents: hasMore,
-        paginationSupported: true,
-        paginationNotice:
-          addedCount > 0
-            ? `已追加 ${addedCount} 条事件（共 ${merged.length} 条）`
-            : hasMore
-              ? '本页事件已合并去重，可继续加载后续分页'
-              : '已同步全部可用分页记录',
-        knownProjects: extractProjects(latestSnap, merged, latestState.knownProjects),
-      });
+      if (isBackfill) {
+        const { ranges, prunedThroughSeq } = collectRetentionRanges(merged);
+        const targetSeq = latestState.backfillTargetSeq ?? bounds.minSeq;
+        const nextLoadedSeq = Math.max(latestState.backfillLoadedSeq ?? 0, pageMaxSeq ?? 0);
+        const reachedTarget =
+          targetSeq !== null &&
+          (nextLoadedSeq >= targetSeq - 1 ||
+            targetSeq <= prunedThroughSeq + 1 ||
+            isSeqRangeCovered(nextLoadedSeq + 1, targetSeq - 1, ranges));
+        const exhausted = !res?.has_more || pageEvents.length === 0 || !res?.next_cursor;
+        const doneBackfill = reachedTarget || exhausted;
+
+        let nextPendingSeqHole: PendingSeqHole | null = null;
+        if (!doneBackfill && nextLoadedSeq > 0 && targetSeq !== null && nextLoadedSeq < targetSeq - 1) {
+          const leftCandidates = merged.filter(e => hasValidSeq(e) && e.seq <= nextLoadedSeq);
+          const rightCandidates = merged.filter(e => hasValidSeq(e) && e.seq >= targetSeq);
+          const leftEv = leftCandidates.at(-1);
+          const rightEv = rightCandidates[0];
+          const fallbackIso = latestSnap?.generated_at ?? new Date().toISOString();
+          nextPendingSeqHole = {
+            fromSeq: nextLoadedSeq + 1,
+            toSeq: targetSeq - 1,
+            fromIso: leftEv?.observed_at ?? rightEv?.observed_at ?? fallbackIso,
+            toIso: rightEv?.observed_at ?? leftEv?.observed_at ?? fallbackIso,
+          };
+        }
+
+        const nextHasMore = !doneBackfill || latestState.tailHasMore;
+        set({
+          snapshot: latestSnap
+            ? {
+                ...latestSnap,
+                events: merged,
+                next_cursor: latestState.tailCursor,
+                has_more: nextHasMore,
+                reset_required: false,
+              }
+            : null,
+          backfillCursor: doneBackfill ? null : (res?.next_cursor ?? null),
+          backfillTargetSeq: doneBackfill ? null : targetSeq,
+          backfillLoadedSeq: doneBackfill ? null : nextLoadedSeq,
+          backfillComplete: doneBackfill,
+          pendingSeqHole: nextPendingSeqHole,
+          cursorProjectId: effectiveProjectId,
+          lastSeq: mergedBounds.maxSeq,
+          hasMoreEvents: nextHasMore,
+          paginationSupported: true,
+          paginationNotice: doneBackfill
+            ? `历史回补已闭合（共 ${merged.length} 条）`
+            : nextPendingSeqHole
+              ? `已回补 ${addedCount} 条事件（共 ${merged.length} 条），待补齐 seq ${nextPendingSeqHole.fromSeq}..${nextPendingSeqHole.toSeq}`
+              : `已回补 ${addedCount} 条事件（共 ${merged.length} 条）`,
+          knownProjects: extractProjects(latestSnap, merged, latestState.knownProjects),
+        });
+      } else {
+        const nextTailCursor = res?.next_cursor ?? latestState.tailCursor;
+        const nextTailCursorSeq =
+          Math.max(latestState.tailCursorSeq ?? 0, pageMaxSeq ?? 0, mergedBounds.maxSeq ?? 0) || null;
+        const nextTailHasMore = Boolean(res?.has_more);
+        const nextLastSeq = Math.max(mergedBounds.maxSeq ?? 0, pageMaxSeq ?? 0) || mergedBounds.maxSeq;
+
+        set({
+          snapshot: latestSnap
+            ? {
+                ...latestSnap,
+                events: merged,
+                next_cursor: nextTailCursor,
+                has_more: nextTailHasMore,
+                reset_required: false,
+              }
+            : null,
+          backfillComplete: true,
+          pendingSeqHole: null,
+          tailCursor: nextTailCursor,
+          tailCursorSeq: nextTailCursorSeq,
+          tailHasMore: nextTailHasMore,
+          cursorProjectId: effectiveProjectId,
+          lastSeq: nextLastSeq,
+          hasMoreEvents: nextTailHasMore,
+          paginationSupported: true,
+          paginationNotice:
+            addedCount > 0
+              ? `已追加 ${addedCount} 条事件（共 ${merged.length} 条）`
+              : nextTailHasMore
+                ? '本页事件已合并去重，可继续加载后续分页'
+                : '已同步全部可用分页记录',
+          knownProjects: extractProjects(latestSnap, merged, latestState.knownProjects),
+        });
+      }
     } catch (e) {
       const errText = String(e);
       if (UNSUPPORTED_IPC_RE.test(errText)) {

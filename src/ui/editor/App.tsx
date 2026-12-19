@@ -31,6 +31,7 @@ import {
   isGapEvent,
   resolveEventSeatLabels,
   resolveInspectorSubject,
+  synthesizeUnloadedSeqGapEvents,
 } from './evidence-model';
 
 const EVENT_WINDOW_LIMIT = 400;
@@ -78,6 +79,7 @@ export function App() {
     error,
     loadingMore,
     hasMoreEvents,
+    pendingSeqHole,
     paginationSupported,
     paginationNotice,
     resetNotice,
@@ -90,6 +92,7 @@ export function App() {
   } = useCockpit();
   const [query, setQuery] = useState('');
   const [projectId, setProjectId] = useState('');
+  const [manualProjectId, setManualProjectId] = useState('');
   const [state, setState] = useState('');
   const [confidence, setConfidence] = useState('');
   const [showInferred, setShowInferred] = useState(true);
@@ -125,17 +128,38 @@ export function App() {
     return { minSeq, maxSeq };
   }, [ordered]);
 
+  const unloadedSeqGapEvents = useMemo(
+    () =>
+      synthesizeUnloadedSeqGapEvents(ordered, {
+        isProjectScoped: Boolean(serverProjectId),
+        pendingHole: pendingSeqHole,
+      }),
+    [ordered, serverProjectId, pendingSeqHole],
+  );
+
+  const timelineSourceEvents = useMemo(
+    () => (unloadedSeqGapEvents.length > 0 ? [...ordered, ...unloadedSeqGapEvents] : ordered),
+    [ordered, unloadedSeqGapEvents],
+  );
+
   const domain = useMemo(
-    () => computeTimelineDomain(ordered, snapshot?.generated_at, snapshot?.open_gaps),
-    [ordered, snapshot?.generated_at, snapshot?.open_gaps],
+    () => computeTimelineDomain(timelineSourceEvents, snapshot?.generated_at, snapshot?.open_gaps),
+    [timelineSourceEvents, snapshot?.generated_at, snapshot?.open_gaps],
   );
   const { start, end, stepTimes } = domain;
   const sliderMax = Math.max(end, start + 1);
   const sliderSpan = Math.max(sliderMax - start, 1);
 
   const gapIntervals = useMemo(
-    () => buildGapIntervals(ordered, start, sliderMax, snapshot?.open_gaps, snapshot?.generated_at),
-    [ordered, start, sliderMax, snapshot?.open_gaps, snapshot?.generated_at],
+    () =>
+      buildGapIntervals(
+        timelineSourceEvents,
+        start,
+        sliderMax,
+        snapshot?.open_gaps,
+        snapshot?.generated_at,
+      ),
+    [timelineSourceEvents, start, sliderMax, snapshot?.open_gaps, snapshot?.generated_at],
   );
   const openGapCount = useMemo(
     () => gapIntervals.filter(g => g.isOpen).length,
@@ -176,9 +200,13 @@ export function App() {
             last_success_at: null,
             message: '历史来源健康不可重建',
           }));
-    const result = project(snapshot.events, snapshot.links ?? [], sourceAt, atIso, snapshot.version);
+    const projectionEvents =
+      unloadedSeqGapEvents.length > 0
+        ? [...snapshot.events, ...unloadedSeqGapEvents]
+        : snapshot.events;
+    const result = project(projectionEvents, snapshot.links ?? [], sourceAt, atIso, snapshot.version);
     return { ...result, mode: snapshot.mode };
-  }, [snapshot, replayAt, atIso]);
+  }, [snapshot, unloadedSeqGapEvents, replayAt, atIso]);
 
   const seatTelemetryMap = useMemo(
     () =>
@@ -296,13 +324,13 @@ export function App() {
       resolveInspectorSubject({
         selected,
         view,
-        ordered,
+        ordered: timelineSourceEvents,
         gapIntervals,
         replayAt,
         snapshot,
         atIso,
       }),
-    [selected, view, ordered, gapIntervals, replayAt, snapshot, atIso],
+    [selected, view, timelineSourceEvents, gapIntervals, replayAt, snapshot, atIso],
   );
 
   const {
@@ -337,6 +365,8 @@ export function App() {
   const selectedSeatTelemetry = resolvedEvidenceSeatId
     ? (seatTelemetryMap.get(resolvedEvidenceSeatId) ?? null)
     : null;
+  const inspectorUsageTokens =
+    selectedSeatTelemetry?.totalTokens ?? selectedSeat?.usage_tokens ?? null;
 
   const chain = useMemo(
     () =>
@@ -497,7 +527,7 @@ export function App() {
       {error && (
         <div role="alert" className="warning alert-bar">
           <span>{error}</span>
-          {showSizeHelper && knownProjects.length > 0 && (
+          {showSizeHelper && (
             <div className="scope-actions">
               <span>缩小服务端项目范围：</span>
               {knownProjects.map(pid => (
@@ -510,6 +540,25 @@ export function App() {
                   仅加载项目 {pid}
                 </button>
               ))}
+              <form
+                className="scope-form"
+                onSubmit={e => {
+                  e.preventDefault();
+                  const trimmed = manualProjectId.trim();
+                  if (trimmed) void setServerProjectScope(trimmed);
+                }}
+              >
+                <input
+                  className="scope-input"
+                  aria-label="服务端项目范围"
+                  placeholder="输入项目 ID"
+                  value={manualProjectId}
+                  onChange={e => setManualProjectId(e.target.value)}
+                />
+                <button type="submit" className="page-btn">
+                  按项目加载
+                </button>
+              </form>
             </div>
           )}
         </div>
@@ -792,9 +841,7 @@ export function App() {
                 </dd>
                 <dt>用量</dt>
                 <dd>
-                  {selectedSeat?.usage_tokens !== null && selectedSeat?.usage_tokens !== undefined
-                    ? selectedSeat.usage_tokens.toLocaleString()
-                    : '—'}
+                  {inspectorUsageTokens !== null ? inspectorUsageTokens.toLocaleString() : '—'}
                 </dd>
                 {selectedSeat && (
                   <>
@@ -1022,6 +1069,7 @@ export function App() {
               ? ` · seq ${seqBounds.minSeq}..${seqBounds.maxSeq}`
               : ''}
             {projectId ? ` · 项目筛选显示 ${filteredOrderedEvents.length} 条` : ''}
+            {unloadedSeqGapEvents.length > 0 ? ` · 待补齐断层 ${unloadedSeqGapEvents.length} 处` : ''}
             {openGapCount > 0 ? ` · 进行中缺口 ${openGapCount} 处` : ''}
           </span>
           <div className="page-actions">

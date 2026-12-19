@@ -192,6 +192,22 @@ header {
   gap: 6px;
 }
 
+.scope-form {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.scope-input {
+  width: 140px;
+  padding: 3px 7px;
+  font-size: 11px;
+  border-radius: 6px;
+  border: 1px solid #df9b47;
+  background: #141f30;
+  color: #e6eefb;
+}
+
 .reset-notice-banner {
   display: flex;
   align-items: center;

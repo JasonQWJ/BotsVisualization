@@ -222,6 +222,13 @@ function classifyGapReason(reason: string | null): {
       detailLabel: '采集器短暂暂停，区间内未观测（非席位空闲）',
     };
   }
+  if (reason === 'pagination_unloaded') {
+    return {
+      category: 'other',
+      badgeLabel: '分页待加载窗口',
+      detailLabel: '历史分页回补尚未闭合，该序号区间事件尚未加载（非席位空闲），请继续点击「加载更多事件」补齐',
+    };
+  }
   if (reason) {
     return {
       category: 'other',
@@ -234,6 +241,133 @@ function classifyGapReason(reason: string | null): {
     badgeLabel: '未指明原因缺口',
     detailLabel: '采集覆盖中断，区间内数据缺失（非席位空闲）',
   };
+}
+
+function subtractCoveredSeqRanges(
+  startSeq: number,
+  endSeq: number,
+  covered: { fromSeq: number; toSeq: number }[],
+): { fromSeq: number; toSeq: number }[] {
+  if (startSeq > endSeq) return [];
+  const uncovered: { fromSeq: number; toSeq: number }[] = [];
+  let cursor = startSeq;
+  for (const range of covered) {
+    if (range.toSeq < cursor) continue;
+    if (range.fromSeq > endSeq) break;
+    if (range.fromSeq > cursor) {
+      uncovered.push({ fromSeq: cursor, toSeq: Math.min(endSeq, range.fromSeq - 1) });
+    }
+    cursor = Math.max(cursor, range.toSeq + 1);
+    if (cursor > endSeq) break;
+  }
+  if (cursor <= endSeq) {
+    uncovered.push({ fromSeq: cursor, toSeq: endSeq });
+  }
+  return uncovered;
+}
+
+export function synthesizeUnloadedSeqGapEvents(
+  ordered: EventRow[],
+  options?: {
+    isProjectScoped?: boolean;
+    pendingHole?: { fromSeq: number; toSeq: number; fromIso: string; toIso: string } | null;
+  },
+): EventRow[] {
+  const rawCovered: { fromSeq: number; toSeq: number }[] = [];
+  for (const event of ordered) {
+    if (!isGapEvent(event)) continue;
+    const p = event.payload_redacted ?? {};
+    if (p.reason === 'pagination_unloaded') continue;
+    const first = p.first_seq;
+    const last = p.last_seq;
+    if (
+      typeof first === 'number' &&
+      Number.isSafeInteger(first) &&
+      first > 0 &&
+      typeof last === 'number' &&
+      Number.isSafeInteger(last) &&
+      last > 0
+    ) {
+      rawCovered.push({ fromSeq: Math.min(first, last), toSeq: Math.max(first, last) });
+    }
+  }
+  rawCovered.sort((a, b) => a.fromSeq - b.fromSeq || a.toSeq - b.toSeq);
+  const covered: { fromSeq: number; toSeq: number }[] = [];
+  for (const r of rawCovered) {
+    const prev = covered.at(-1);
+    if (prev && r.fromSeq <= prev.toSeq + 1) {
+      prev.toSeq = Math.max(prev.toSeq, r.toSeq);
+    } else {
+      covered.push({ ...r });
+    }
+  }
+
+  const synthetic: EventRow[] = [];
+  const makeHoleEvent = (
+    fromSeq: number,
+    toSeq: number,
+    rawFromIso: string,
+    rawToIso: string,
+  ): EventRow => {
+    const fromMs = parseFiniteTime(rawFromIso);
+    const toMs = parseFiniteTime(rawToIso);
+    let fromIso = rawFromIso;
+    let toIso = rawToIso;
+    if (fromMs !== null && toMs !== null && fromMs > toMs) {
+      fromIso = new Date(toMs).toISOString();
+      toIso = new Date(fromMs).toISOString();
+    }
+    return {
+      event_id: `seq-hole:${fromSeq}-${toSeq}`,
+      source: 'observer',
+      source_instance: 'pagination',
+      source_key: 'pagination_hole',
+      type: 'gap',
+      source_time: null,
+      observed_at: toIso,
+      entity_json: {},
+      payload_redacted: {
+        from: fromIso,
+        to: toIso,
+        reason: 'pagination_unloaded',
+        first_seq: fromSeq,
+        last_seq: toSeq,
+      },
+      evidence_type: 'gap',
+      confidence: 'unknown',
+      source_version: null,
+    };
+  };
+
+  if (options?.isProjectScoped) {
+    if (options.pendingHole) {
+      const hole = options.pendingHole;
+      const uncovered = subtractCoveredSeqRanges(hole.fromSeq, hole.toSeq, covered);
+      for (const seg of uncovered) {
+        synthetic.push(makeHoleEvent(seg.fromSeq, seg.toSeq, hole.fromIso, hole.toIso));
+      }
+    }
+    return synthetic;
+  }
+
+  const withSeq = ordered
+    .filter(
+      (e): e is EventRow & { seq: number } =>
+        typeof e.seq === 'number' && Number.isSafeInteger(e.seq) && e.seq > 0,
+    )
+    .sort((a, b) => a.seq - b.seq);
+
+  for (let i = 0; i < withSeq.length - 1; i++) {
+    const prev = withSeq[i];
+    const next = withSeq[i + 1];
+    if (prev.seq + 1 >= next.seq) continue;
+    const uncovered = subtractCoveredSeqRanges(prev.seq + 1, next.seq - 1, covered);
+    for (const seg of uncovered) {
+      synthetic.push(makeHoleEvent(seg.fromSeq, seg.toSeq, prev.observed_at, next.observed_at));
+    }
+  }
+
+  return synthetic;
 }
 
 export function materializeOpenGapEvents(
