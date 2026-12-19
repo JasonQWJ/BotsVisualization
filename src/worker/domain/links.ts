@@ -6,8 +6,8 @@ export function resolveSeat(refs:{type:string;id:string}[], links:LinkRow[], at:
   const adjacent=new Map<string,{key:string;evidence:string}[]>();
   for(const l of links) {
     if(l.confidence!=='exact'||l.relation!=='binding'||!l.evidence_ref||l.valid_from>at||(l.valid_to&&l.valid_to<=at))continue;
-    // Accounts/Keychain are never identity edges: assistant and coordinator may share one.
-    if([l.from_type,l.to_type].some(t=>/account|keychain|credential/i.test(t)))continue;
+    // Accounts/Keychain/OAuth are never identity edges: distinct seats may share one.
+    if ([l.from_type, l.to_type].some(t => /(?:account|keychain|credential|oauth|auth)/i.test(t))) continue;
     const a=key(l.from_type,l.from_id),b=key(l.to_type,l.to_id);
     for(const [x,y] of [[a,b],[b,a]]) {const v=adjacent.get(x)??[];v.push({key:y,evidence:l.evidence_ref});adjacent.set(x,v);}
   }
@@ -30,6 +30,7 @@ export function bindingsForEvents(events:EventRow[]):LinkRow[] {
   const pairs:[string,string,string,string][]=[];
   if(x.session_id&&x.agy_seat) pairs.push(['session',x.session_id,'seat',x.agy_seat]);
   if(x.bot_id&&x.session_id) pairs.push(['bot',x.bot_id,'session',x.session_id]);
+  if(x.bot_id&&x.agy_seat) pairs.push(['bot',x.bot_id,'seat',x.agy_seat]);
   for(const [from_type,from_id,to_type,to_id] of pairs) links.push({link_id:`binding:${e.event_id}:${from_type}:${to_type}`,from_type,from_id,to_type,to_id,relation:'binding',confidence:'exact',evidence_ref:e.event_id,valid_from:e.observed_at,valid_to:null});
  }
  return links;

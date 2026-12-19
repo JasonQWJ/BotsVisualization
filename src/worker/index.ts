@@ -9,11 +9,27 @@ import {
   type AgyRootsPolicy,
 } from './security/runtime-roots';
 import { EventStore } from './store/event-store';
-import { EventPaginationService } from './store/event-pagination';
+import { EventPaginationService, encodeEventCursor } from './store/event-pagination';
 import { Scheduler, MemoryGuard, CpuGuard, busyRetry, type Activity } from './scheduler';
-import { scanOrchestration, type ApprovedProfile } from './adapters/orchestration-db';
-import { scanSessionDomain, type SessionProfile } from './adapters/session-domain-db';
-import { scanAgy, type AgyProfile } from './adapters/agy-sqlite';
+import {
+  ORCA_ORCHESTRATION_TABLES,
+  scanOrchestration,
+  type MultiTableCursor,
+  type OrchestrationProfile,
+} from './adapters/orchestration-db';
+import {
+  ORCA_SESSION_DOMAIN_TABLES,
+  scanSessionDomain,
+  type AnySessionProfile,
+  type SessionDomainMultiCursor,
+} from './adapters/session-domain-db';
+import {
+  scanAgy,
+  scanAgySessionsForSeat,
+  type AgyDirCursor,
+  type AgyProtobufProfile,
+  type AnyAgyProfile,
+} from './adapters/agy-sqlite';
 import {
   HostActivityTracker,
   HOST_HEALTH_POLL_MS,
@@ -25,11 +41,14 @@ import { RecoveryGate } from './adapters/recovery-gate';
 import { project } from './domain/projection';
 import {
   SEATS,
+  SNAPSHOT_LIMIT_BYTES,
   assertSnapshotSize,
   type CheckpointRow,
   type EventRow,
+  type EventsPageRequest,
   type LinkRow,
   type SeatId,
+  type Snapshot,
   type SnapshotRequest,
   type SourceHealth,
 } from '../protocol';
@@ -54,11 +73,20 @@ const AGY_SOURCES: readonly AgySourceName[] = SEATS.map(seat => `agy-${seat}` as
 const ALL_SOURCES: readonly SourceName[] = ['orchestration', 'session_domain', ...AGY_SOURCES];
 const SAFE_TEXT_RE = /^[\w.:-]{1,160}$/;
 const CONTROL_CHAR = /[\u0000-\u001F\u007F]/;
+const MAX_PROFILE_BYTES = 16384;
+const MAX_MAP_ENTRIES = 128;
+const BASELINE_INTERVAL_MS = 5 * 60 * 1000;
+const SNAPSHOT_PAGE_MARGIN_BYTES = 32 * 1024;
+const SEAT_SET = new Set<string>(SEATS);
+const ORCH_TABLE_SET = new Set<string>(ORCA_ORCHESTRATION_TABLES);
+const SDOM_TABLE_SET = new Set<string>(ORCA_SESSION_DOMAIN_TABLES);
 
 let store: EventStore | null = null;
 let timer: ReturnType<typeof setTimeout> | null = null;
 let stopping = false;
 let lastHeartbeat = 0;
+let lastBaselineAt = 0;
+let lastBaselineSeq = -1;
 let version = 0;
 let activity: Activity = 'unknown';
 
@@ -107,6 +135,10 @@ function safeText(x: unknown): string | null {
   return typeof x === 'string' && SAFE_TEXT_RE.test(x) ? x : null;
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
 function publish(orca: Host) {
   version++;
   try {
@@ -114,19 +146,99 @@ function publish(orca: Host) {
   } catch {}
 }
 
-function snapshot(input?: SnapshotRequest) {
+export function buildSnapshot(
+  eventStore: EventStore | null,
+  sources: SourceHealth[],
+  snapshotVersion: number,
+  at: string,
+  input?: SnapshotRequest,
+): Snapshot {
   const rawProjectId = input?.project_id;
   let projectFilter: string | null = null;
   if (rawProjectId !== undefined && rawProjectId !== '') {
     projectFilter = safeText(rawProjectId);
     if (!projectFilter) throw new Error('无效项目筛选标识');
   }
-  const rawEvents = store?.recent(1500) ?? [];
+
+  const usesPagination =
+    input?.cursor !== undefined || input?.after_seq !== undefined || input?.limit !== undefined;
+  const links = eventStore?.links() ?? [];
+  const openGaps = eventStore?.openGaps() ?? [];
+
+  if (eventStore && usesPagination) {
+    const page = eventStore.readPage({
+      cursor: input?.cursor,
+      afterSeq: input?.after_seq,
+      limit: input?.limit,
+      project_id: projectFilter ?? undefined,
+      includeGaps: true,
+      maxBytes: SNAPSHOT_LIMIT_BYTES - SNAPSHOT_PAGE_MARGIN_BYTES,
+    });
+    const projected = project(page.events, links, sources, at, snapshotVersion);
+    return assertSnapshotSize({
+      ...projected,
+      open_gaps: openGaps,
+      next_cursor: page.nextCursor,
+      has_more: page.hasMore,
+      reset_required: page.resetRequired,
+    });
+  }
+
+  const rawEvents = eventStore?.recent(1500) ?? [];
   const events = projectFilter
     ? rawEvents.filter(e => e.entity_json.project_id === projectFilter || e.type === 'gap')
     : rawEvents;
-  const links = store?.links() ?? [];
-  return assertSnapshotSize(project(events, links, [...health.values()], now(), version));
+  const projected = project(events, links, sources, at, snapshotVersion);
+  const lastEventSeq = rawEvents.at(-1)?.seq;
+  const maxSeq = eventStore?.seqBounds().maxSeq ?? null;
+  const tailSeq = lastEventSeq ?? maxSeq;
+  const nextCursor =
+    tailSeq !== null && Number.isSafeInteger(tailSeq) && tailSeq > 0
+      ? encodeEventCursor(tailSeq, projectFilter ?? undefined)
+      : null;
+
+  return assertSnapshotSize({
+    ...projected,
+    open_gaps: openGaps,
+    next_cursor: nextCursor,
+    has_more: false,
+    reset_required: false,
+  });
+}
+
+function snapshot(input?: SnapshotRequest) {
+  return buildSnapshot(store, [...health.values()], version, now(), input);
+}
+
+function maybeSaveBaseline(force = false) {
+  if (!store) return;
+  const ts = Date.now();
+  if (!force && ts - lastBaselineAt < BASELINE_INTERVAL_MS) return;
+  const maxSeq = store.seqBounds().maxSeq;
+  if (maxSeq === null || maxSeq <= lastBaselineSeq) return;
+  const at = now();
+  const snap = buildSnapshot(store, [...health.values()], version, at);
+  const compact = {
+    version: snap.version,
+    generated_at: snap.generated_at,
+    mode: snap.mode,
+    as_of_seq: maxSeq,
+    event_count: snap.events.length,
+    seats: snap.seats,
+    nodes: snap.nodes.slice(0, 100),
+    edges: snap.edges.slice(0, 100),
+    sources: snap.sources,
+    open_gaps: snap.open_gaps ?? [],
+  };
+  const saved = store.saveBaseline({
+    as_of_seq: maxSeq,
+    generated_at: at,
+    snapshot: compact as unknown as Record<string, unknown>,
+  });
+  if (saved.saved) {
+    lastBaselineAt = ts;
+    lastBaselineSeq = maxSeq;
+  }
 }
 
 function saveHeartbeat(force = false) {
@@ -154,6 +266,47 @@ function isValidConfigPath(value: unknown): value is string {
   );
 }
 
+function validateSeatMap(value: unknown): void {
+  if (!isPlainObject(value)) throw new Error('映射配置无效');
+  const entries = Object.entries(value);
+  if (entries.length > MAX_MAP_ENTRIES) throw new Error('映射配置无效');
+  for (const [k, v] of entries) {
+    if (!SAFE_TEXT_RE.test(k) || typeof v !== 'string' || !SEAT_SET.has(v)) {
+      throw new Error('映射配置无效');
+    }
+  }
+}
+
+function validateProjectMap(value: unknown): void {
+  if (!isPlainObject(value)) throw new Error('映射配置无效');
+  const entries = Object.entries(value);
+  if (entries.length > MAX_MAP_ENTRIES) throw new Error('映射配置无效');
+  for (const [k, v] of entries) {
+    if (
+      k.length === 0 ||
+      k.length > 512 ||
+      CONTROL_CHAR.test(k) ||
+      typeof v !== 'string' ||
+      !SAFE_TEXT_RE.test(v) ||
+      v.includes('/') ||
+      v.includes('\\')
+    ) {
+      throw new Error('映射配置无效');
+    }
+  }
+}
+
+function validateTablesList(value: unknown, allowed: Set<string>): void {
+  if (!Array.isArray(value) || value.length === 0 || value.length > allowed.size) {
+    throw new Error('映射表配置无效');
+  }
+  for (const t of value) {
+    if (typeof t !== 'string' || !allowed.has(t)) {
+      throw new Error('映射表配置无效');
+    }
+  }
+}
+
 function readConfig(name: SourceName): Record<string, unknown> | null {
   if (existsSync(privateDir) && lstatSync(privateDir).isSymbolicLink()) {
     throw new Error('私有目录不能是符号链接');
@@ -162,9 +315,9 @@ function readConfig(name: SourceName): Record<string, unknown> | null {
   if (!existsSync(file)) return null;
   if (lstatSync(file).isSymbolicLink()) throw new Error('映射配置不能是符号链接');
   const raw = readFileSync(file, 'utf8');
-  if (Buffer.byteLength(raw) > 8192) throw new Error('映射配置过大');
+  if (Buffer.byteLength(raw) > MAX_PROFILE_BYTES) throw new Error('映射配置过大');
   const value = JSON.parse(raw) as Record<string, unknown>;
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('映射配置无效');
+  if (!isPlainObject(value)) throw new Error('映射配置无效');
   if (typeof value.fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(value.fingerprint)) {
     throw new Error('映射指纹无效');
   }
@@ -174,11 +327,43 @@ function readConfig(name: SourceName): Record<string, unknown> | null {
       safeIdentifier(v);
     }
   }
+  if (value.mode !== undefined) {
+    if (name === 'orchestration' || name === 'session_domain') {
+      if (value.mode !== 'orca_v1') throw new Error('映射模式无效');
+    } else if (value.mode !== 'protobuf_v1') {
+      throw new Error('映射模式无效');
+    }
+  }
+  if (value.tables !== undefined) {
+    if (name === 'orchestration') validateTablesList(value.tables, ORCH_TABLE_SET);
+    else if (name === 'session_domain') validateTablesList(value.tables, SDOM_TABLE_SET);
+    else throw new Error('映射表配置无效');
+  }
+  if (value.botSeatMap !== undefined) validateSeatMap(value.botSeatMap);
+  if (value.launchDirSeatMap !== undefined) validateSeatMap(value.launchDirSeatMap);
+  if (value.corroboratedSessionSeats !== undefined) validateSeatMap(value.corroboratedSessionSeats);
+  if (value.worktreeProjectMap !== undefined) validateProjectMap(value.worktreeProjectMap);
+  if (value.workspaceProjectMap !== undefined) validateProjectMap(value.workspaceProjectMap);
   if (value.file !== undefined && !isValidConfigPath(value.file)) {
     throw new Error('映射路径无效');
   }
   if (value.allowedRoot !== undefined && !isValidConfigPath(value.allowedRoot)) {
     throw new Error('映射路径无效');
+  }
+  if (value.acpSessionsRoot !== undefined && !isValidConfigPath(value.acpSessionsRoot)) {
+    throw new Error('映射路径无效');
+  }
+  if (value.sessionId !== undefined && !safeText(value.sessionId)) {
+    throw new Error('映射会话无效');
+  }
+  if (value.sessionIds !== undefined) {
+    if (
+      !Array.isArray(value.sessionIds) ||
+      value.sessionIds.length > MAX_MAP_ENTRIES ||
+      !value.sessionIds.every(s => safeText(s) !== null)
+    ) {
+      throw new Error('映射会话无效');
+    }
   }
   if (value.allowedRoots !== undefined) {
     if (
@@ -192,11 +377,20 @@ function readConfig(name: SourceName): Record<string, unknown> | null {
   return value;
 }
 
-function profileAllowedRoots(cfg: Record<string, unknown>): string[] {
+function profileAllowedRoots(cfg: Record<string, unknown>): string[] | undefined {
+  if (cfg.allowedRoot === undefined && cfg.allowedRoots === undefined) return undefined;
   const roots: string[] = [];
   if (typeof cfg.allowedRoot === 'string') roots.push(cfg.allowedRoot);
   if (Array.isArray(cfg.allowedRoots)) roots.push(...(cfg.allowedRoots as string[]));
   return roots;
+}
+
+function profileSessionIds(cfg: Record<string, unknown>): string[] | undefined {
+  if (cfg.sessionId === undefined && cfg.sessionIds === undefined) return undefined;
+  const sids: string[] = [];
+  if (typeof cfg.sessionId === 'string') sids.push(cfg.sessionId);
+  if (Array.isArray(cfg.sessionIds)) sids.push(...(cfg.sessionIds as string[]));
+  return [...new Set(sids)];
 }
 
 async function scanOne(
@@ -205,6 +399,7 @@ async function scanOne(
   orca: Host,
   policy: AgyRootsPolicy | null,
   otherSeatRoots: Partial<Record<SeatId, readonly string[]>>,
+  otherSeatSessionIds: Partial<Record<SeatId, readonly string[]>>,
   prefetchedCfg?: Record<string, unknown> | null,
 ) {
   if (!store || !scheduler.canRun(name)) return;
@@ -220,47 +415,107 @@ async function scanOne(
     return;
   }
 
-  let file: string;
-  let roots: string[];
+  let file = '';
+  let roots: string[] = [];
+  let isAgyDirMode = false;
+
   if (name === 'orchestration') {
-    file = join(orcaRoot, 'orchestration.db');
+    file = typeof cfg.file === 'string' ? cfg.file : join(orcaRoot, 'orchestration.db');
     roots = [orcaRoot];
   } else if (name === 'session_domain') {
     file = typeof cfg.file === 'string' ? cfg.file : join(orcaRoot, 'agent-session-domain.db');
     roots = await resolveSessionDomainRoots(orcaRoot, policy);
   } else {
     const seat = name.slice(4) as SeatId;
-    file = typeof cfg.file === 'string' ? cfg.file : '';
-    if (!file) throw new Error('AGY 文件未配置');
     const customRoots = profileAllowedRoots(cfg);
-    roots = await resolveAgyAllowedRoots(seat, {
-      policy,
-      profileAllowedRoots: customRoots.length > 0 ? customRoots : undefined,
-      otherSeatRoots,
-    });
+    const cfgSessionIds = profileSessionIds(cfg);
+    const cfgAcpRoots =
+      typeof cfg.acpSessionsRoot === 'string' ? [cfg.acpSessionsRoot] : undefined;
+    if (cfg.mode === 'protobuf_v1' && !cfg.file) {
+      isAgyDirMode = true;
+      roots = await resolveAgyAllowedRoots(seat, {
+        policy,
+        profileAllowedRoots: customRoots,
+        acpSessionsRoots: cfgAcpRoots,
+        sessionIds: cfgSessionIds,
+        otherSeatRoots,
+        otherSeatSessionIds,
+      });
+    } else {
+      file = typeof cfg.file === 'string' ? cfg.file : '';
+      if (!file) throw new Error('AGY 文件未配置');
+      roots = await resolveAgyAllowedRoots(seat, {
+        policy,
+        profileAllowedRoots: customRoots,
+        acpSessionsRoots: cfgAcpRoots,
+        sessionIds: cfgSessionIds,
+        otherSeatRoots,
+        otherSeatSessionIds,
+      });
+    }
   }
 
-  const validatedFile = await safeReadSqlitePath(file, roots);
-  const stat = statSync(validatedFile);
-  const identity = `${stat.dev}:${stat.ino}`;
   const configHash = profileSignature(cfg);
-  const signature = `${configHash}:${identity}:${stat.size}:${stat.mtimeMs}`;
+  let identity: string;
+  let signature: string;
+  if (isAgyDirMode) {
+    identity = `dir:${profileSignature([...roots].sort())}`;
+    signature = `${configHash}:${identity}`;
+  } else {
+    const validatedFile = await safeReadSqlitePath(file, roots);
+    const stat = statSync(validatedFile);
+    file = validatedFile;
+    identity = `${stat.dev}:${stat.ino}`;
+    signature = `${configHash}:${identity}:${stat.size}:${stat.mtimeMs}`;
+  }
+
   const gate = gates.get(name) ?? new RecoveryGate();
   gates.set(name, gate);
   if (!gate.allows(signature)) return;
 
   const old = cp(name);
   const same = old.cursor_json.configHash === configHash && old.cursor_json.identity === identity;
-  const cursor = same ? ((old.cursor_json.cursor as unknown as Cursor | null) ?? null) : null;
+  const cursor = same
+    ? ((old.cursor_json.cursor as unknown as
+        | Cursor
+        | MultiTableCursor
+        | SessionDomainMultiCursor
+        | AgyDirCursor
+        | null) ?? null)
+    : null;
 
   try {
-    const result = await busyRetry(async () =>
-      name === 'orchestration'
-        ? scanOrchestration(validatedFile, roots, cfg as unknown as ApprovedProfile, cursor)
-        : name === 'session_domain'
-          ? scanSessionDomain(validatedFile, roots, cfg as unknown as SessionProfile, cursor)
-          : scanAgy(validatedFile, roots, cfg as unknown as AgyProfile, cursor),
-    );
+    const result = await busyRetry(async () => {
+      if (name === 'orchestration') {
+        return scanOrchestration(
+          file,
+          roots,
+          cfg as unknown as OrchestrationProfile,
+          cursor as Cursor | MultiTableCursor | null,
+        );
+      }
+      if (name === 'session_domain') {
+        return scanSessionDomain(
+          file,
+          roots,
+          cfg as unknown as AnySessionProfile,
+          cursor as Cursor | SessionDomainMultiCursor | null,
+        );
+      }
+      if (isAgyDirMode) {
+        const seat = name.slice(4) as SeatId;
+        return scanAgySessionsForSeat(seat, cfg as unknown as AgyProtobufProfile, {
+          policy,
+          acpSessionsRoots:
+            typeof cfg.acpSessionsRoot === 'string' ? [cfg.acpSessionsRoot] : undefined,
+          sessionIds: profileSessionIds(cfg),
+          otherSeatRoots,
+          otherSeatSessionIds,
+          cursor: cursor as AgyDirCursor | Cursor | null,
+        });
+      }
+      return scanAgy(file, roots, cfg as unknown as AnyAgyProfile, cursor as Cursor | null);
+    });
     const generation = same ? old.generation : old.generation + 1;
     const events = result.events.map(e => ({
       ...e,
@@ -343,6 +598,8 @@ async function tick(orca: Host) {
           ? {
               seatBaseDirs: runtimeCfg.agyAllowedRoots?.seatBaseDirs,
               perSeatRoots: runtimeCfg.agyAllowedRoots?.perSeatRoots,
+              acpSessionsRoots: runtimeCfg.agyAllowedRoots?.acpSessionsRoots,
+              perSeatSessionIds: runtimeCfg.agyAllowedRoots?.perSeatSessionIds,
               sessionDomainRoots: runtimeCfg.sessionDomainRoots,
             }
           : null;
@@ -353,6 +610,7 @@ async function tick(orca: Host) {
       const agyConfigs = new Map<AgySourceName, Record<string, unknown> | null>();
       const agyConfigErrors = new Set<AgySourceName>();
       const allProfileRoots: Partial<Record<SeatId, string[]>> = {};
+      const allProfileSessionIds: Partial<Record<SeatId, string[]>> = {};
 
       if (!policyError) {
         for (const name of AGY_SOURCES) {
@@ -360,8 +618,11 @@ async function tick(orca: Host) {
             const cfg = readConfig(name);
             agyConfigs.set(name, cfg);
             if (cfg) {
+              const seat = name.slice(4) as SeatId;
               const roots = profileAllowedRoots(cfg);
-              if (roots.length > 0) allProfileRoots[name.slice(4) as SeatId] = roots;
+              if (roots && roots.length > 0) allProfileRoots[seat] = roots;
+              const sids = profileSessionIds(cfg);
+              if (sids && sids.length > 0) allProfileSessionIds[seat] = sids;
             }
           } catch {
             agyConfigErrors.add(name);
@@ -394,7 +655,7 @@ async function tick(orca: Host) {
         }
         try {
           const prefetched = name.startsWith('agy-') ? agyConfigs.get(name as AgySourceName) : undefined;
-          await scanOne(name, delay, orca, policy, allProfileRoots, prefetched);
+          await scanOne(name, delay, orca, policy, allProfileRoots, allProfileSessionIds, prefetched);
         } catch {
           scheduler.failure(name);
           health.set(name, {
@@ -406,6 +667,7 @@ async function tick(orca: Host) {
           });
         }
       }
+      maybeSaveBaseline();
     }
   } catch {
     try {
@@ -427,7 +689,7 @@ async function tick(orca: Host) {
   if (!stopping) timer = setTimeout(() => void tick(orca), delay);
 }
 
-/** Ready-to-wire pagination service facade (IPC registration awaits src/protocol.ts update). */
+/** Pagination service bound to the active private EventStore. */
 export function createEventPaginationService(): EventPaginationService {
   return new EventPaginationService(() => store);
 }
@@ -437,6 +699,10 @@ export default async function activate(orca: Host) {
   hostActivity.clear();
   activity = 'unknown';
   store = new EventStore(join(privateDir, 'events.db'));
+  const latest = store.latestBaseline();
+  lastBaselineSeq = latest ? latest.as_of_seq : -1;
+  lastBaselineAt = latest ? Date.parse(latest.generated_at) || 0 : 0;
+
   health.set('orca_host', createInitialHostHealth(cp('orca_host').last_success_at));
   const previous = cp('collector');
   if (previous.last_success_at && Date.now() - Date.parse(previous.last_success_at) > 45_000) {
@@ -457,7 +723,9 @@ export default async function activate(orca: Host) {
     };
     store.append([event], { ...previous, last_success_at: t }, true);
   }
+  const pagination = createEventPaginationService();
   orca.panels.handle('snapshot.get', (input?: SnapshotRequest) => snapshot(input));
+  orca.panels.handle('events.page', (input?: EventsPageRequest) => pagination.readIpcPage(input));
   orca.panels.handle('ui.heartbeat', (input: { view?: string }) => {
     if (input?.view === 'editor' || input?.view === 'panel') scheduler.heartbeat(input.view);
     return { ok: true };
@@ -494,6 +762,7 @@ export async function deactivate() {
   if (timer) clearTimeout(timer);
   if (store) {
     try {
+      maybeSaveBaseline(true);
       saveHeartbeat(true);
     } finally {
       store.close();

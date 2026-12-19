@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { realpath, stat } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
@@ -8,6 +9,8 @@ import { isDeniedPath } from './allowlist-and-redact';
 export interface AgyRootsPolicy {
   seatBaseDirs?: string[];
   perSeatRoots?: Partial<Record<SeatId, string[]>>;
+  acpSessionsRoots?: string[];
+  perSeatSessionIds?: Partial<Record<SeatId, string[]>>;
   sessionDomainRoots?: string[];
 }
 
@@ -15,6 +18,8 @@ export interface RuntimeRootsConfig {
   agyAllowedRoots?: {
     seatBaseDirs?: string[];
     perSeatRoots?: Partial<Record<SeatId, string[]>>;
+    acpSessionsRoots?: string[];
+    perSeatSessionIds?: Partial<Record<SeatId, string[]>>;
   };
   sessionDomainRoots?: string[];
 }
@@ -23,17 +28,48 @@ export interface ResolveAgyRootsOptions {
   policy?: AgyRootsPolicy | null;
   profileAllowedRoots?: readonly string[];
   otherSeatRoots?: Partial<Record<SeatId, readonly string[]>>;
+  acpSessionsRoots?: readonly string[];
+  sessionIds?: readonly string[];
+  otherSeatSessionIds?: Partial<Record<SeatId, readonly string[]>>;
   defaultBaseDir?: string;
 }
 
 const MAX_RUNTIME_CONFIG_BYTES = 16384;
 const MAX_ROOT_ENTRIES = 16;
+const MAX_SESSION_ID_ENTRIES = 128;
+const SAFE_ID_RE = /^[\w.:-]{1,160}$/;
 const CONTROL_CHAR = /[\u0000-\u001F\u007F]/;
 const SECRET_PATTERN =
   /(?:access[_-]?token|refresh[_-]?token|auth[_-]?token|oauth|password|passwd|secret|credential|api[_-]?key|private[_-]?key|bearer\s+|gh[opusr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9_-]{16,})/i;
 const SEAT_SET = new Set<string>(SEATS);
 const ALLOWED_TOP_KEYS = new Set(['agyAllowedRoots', 'sessionDomainRoots']);
-const ALLOWED_AGY_KEYS = new Set(['seatBaseDirs', 'perSeatRoots']);
+const ALLOWED_AGY_KEYS = new Set([
+  'seatBaseDirs',
+  'perSeatRoots',
+  'acpSessionsRoots',
+  'perSeatSessionIds',
+]);
+
+export function agySessionHashDir(sessionId: string): string {
+  if (typeof sessionId !== 'string' || !SAFE_ID_RE.test(sessionId)) {
+    throw new Error('无效会话标识');
+  }
+  return createHash('sha256').update(sessionId).digest('hex').slice(0, 32);
+}
+
+function validateSessionIdArray(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length > MAX_SESSION_ID_ENTRIES) {
+    throw new Error('运行时根目录配置无效');
+  }
+  const result: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string' || !SAFE_ID_RE.test(item) || SECRET_PATTERN.test(item)) {
+      throw new Error('运行时根目录配置无效');
+    }
+    result.push(item);
+  }
+  return result;
+}
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -63,13 +99,35 @@ function rootsOverlap(a: string, b: string): boolean {
   return a === b || a.startsWith(b + path.sep) || b.startsWith(a + path.sep);
 }
 
+function addAncestors(target: Set<string>, startDir: string): void {
+  let current = path.resolve(startDir);
+  const fsRoot = path.parse(current).root;
+  while (true) {
+    target.add(current);
+    if (current === fsRoot) break;
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+}
+
 async function resolveBroadRoots(): Promise<Set<string>> {
   const broad = new Set<string>();
-  for (const dir of [homedir(), tmpdir()]) {
+  const bases = [homedir(), tmpdir()];
+  if (process.platform !== 'win32') {
+    bases.push(
+      path.join(path.sep, 'tmp'),
+      path.join(path.sep, 'private', 'tmp'),
+      path.join(path.sep, 'Users'),
+      path.join(path.sep, 'home'),
+    );
+  }
+  for (const dir of bases) {
+    addAncestors(broad, dir);
     try {
-      broad.add(await realpath(dir));
+      addAncestors(broad, await realpath(dir));
     } catch {
-      broad.add(path.resolve(dir));
+      // Directory may not exist on every platform.
     }
   }
   return broad;
@@ -213,6 +271,20 @@ export function loadRuntimeRootsConfig(privateDir: string): RuntimeRootsConfig |
       }
       agy.perSeatRoots = perSeatRoots;
     }
+    if (parsed.agyAllowedRoots.acpSessionsRoots !== undefined) {
+      agy.acpSessionsRoots = validateRootStringArray(parsed.agyAllowedRoots.acpSessionsRoots);
+    }
+    if (parsed.agyAllowedRoots.perSeatSessionIds !== undefined) {
+      if (!isPlainObject(parsed.agyAllowedRoots.perSeatSessionIds)) {
+        throw new Error('运行时根目录配置无效');
+      }
+      const perSeatSessionIds: Partial<Record<SeatId, string[]>> = {};
+      for (const [seatKey, sids] of Object.entries(parsed.agyAllowedRoots.perSeatSessionIds)) {
+        if (!SEAT_SET.has(seatKey)) throw new Error('运行时根目录配置无效');
+        perSeatSessionIds[seatKey as SeatId] = validateSessionIdArray(sids);
+      }
+      agy.perSeatSessionIds = perSeatSessionIds;
+    }
     config.agyAllowedRoots = agy;
   }
 
@@ -235,10 +307,17 @@ export async function resolveAgyAllowedRoots(
   if (!SEAT_SET.has(seat)) throw new Error('未知席位');
 
   const policy = options?.policy ?? null;
-  const hasSeatBaseDirs = Boolean(policy?.seatBaseDirs && policy.seatBaseDirs.length > 0);
-  const policyPerSeat = policy?.perSeatRoots?.[seat];
-  const hasPerSeatPolicy = Boolean(policyPerSeat && policyPerSeat.length > 0);
-  const hasPolicyForSeat = hasSeatBaseDirs || hasPerSeatPolicy;
+  const hasSeatBaseDirs = policy?.seatBaseDirs !== undefined;
+  const hasPerSeatPolicy =
+    policy?.perSeatRoots !== undefined &&
+    Object.prototype.hasOwnProperty.call(policy.perSeatRoots, seat);
+  const policyPerSeat = hasPerSeatPolicy ? policy!.perSeatRoots![seat]! : undefined;
+  const hasPolicyAcpRoots = policy?.acpSessionsRoots !== undefined;
+  const hasPolicyAcpSessionIds =
+    policy?.perSeatSessionIds !== undefined &&
+    Object.prototype.hasOwnProperty.call(policy.perSeatSessionIds, seat);
+  const hasAcpPolicy = hasPolicyAcpRoots || hasPolicyAcpSessionIds;
+  const hasPolicyForSeat = hasSeatBaseDirs || hasPerSeatPolicy || hasAcpPolicy;
 
   const validatedBaseDirs: string[] = [];
   if (hasSeatBaseDirs) {
@@ -248,20 +327,101 @@ export async function resolveAgyAllowedRoots(
     }
   }
 
-  const policyRoots: string[] = [];
-  for (const resolvedBase of validatedBaseDirs) {
-    const seatDir = await canonicalizeAllowedRoot(join(resolvedBase, seat), { allowMissing: true });
-    if (seatDir) policyRoots.push(seatDir);
-  }
-  if (hasPerSeatPolicy) {
-    for (const explicit of policyPerSeat!) {
-      const resolved = await canonicalizeAllowedRoot(explicit, { allowMissing: false });
-      if (resolved) policyRoots.push(resolved);
+  const validatedPolicyAcpRoots: string[] = [];
+  if (hasPolicyAcpRoots) {
+    for (const acpRoot of policy!.acpSessionsRoots!) {
+      const resolvedAcp = await canonicalizeAllowedRoot(acpRoot, { allowMissing: false });
+      if (resolvedAcp) validatedPolicyAcpRoots.push(resolvedAcp);
     }
   }
+
+  const validatedProfileAcpRoots: string[] = [];
+  const hasProfileAcpRoots = options?.acpSessionsRoots !== undefined;
+  if (hasProfileAcpRoots) {
+    for (const acpRoot of options!.acpSessionsRoots!) {
+      const resolvedAcp = await canonicalizeAllowedRoot(acpRoot, { allowMissing: false });
+      if (resolvedAcp) validatedProfileAcpRoots.push(resolvedAcp);
+    }
+    if (hasPolicyAcpRoots) {
+      for (const pAcp of validatedProfileAcpRoots) {
+        const contained = validatedPolicyAcpRoots.some(
+          allowed => pAcp === allowed || pAcp.startsWith(allowed + path.sep),
+        );
+        if (!contained) {
+          throw new Error('AGY 席位配置超出运行时白名单根目录');
+        }
+      }
+    }
+  }
+
+  const effectiveAcpRoots = hasProfileAcpRoots
+    ? [...new Set(validatedProfileAcpRoots)]
+    : [...new Set(validatedPolicyAcpRoots)];
+
+  const policySessionIds = hasPolicyAcpSessionIds ? policy!.perSeatSessionIds![seat]! : undefined;
+  const optionSessionIds = options?.sessionIds;
+  const effectiveSessionIds = (() => {
+    if (optionSessionIds !== undefined) {
+      const validated = optionSessionIds.map(sid => {
+        if (typeof sid !== 'string' || !SAFE_ID_RE.test(sid)) throw new Error('无效会话标识');
+        return sid;
+      });
+      if (hasPolicyAcpSessionIds) {
+        const allowedSet = new Set(policySessionIds);
+        for (const sid of validated) {
+          if (!allowedSet.has(sid)) {
+            throw new Error('AGY 席位会话超出运行时白名单');
+          }
+        }
+      }
+      return [...new Set(validated)];
+    }
+    if (policySessionIds !== undefined) {
+      return [
+        ...new Set(
+          policySessionIds.map(sid => {
+            if (typeof sid !== 'string' || !SAFE_ID_RE.test(sid)) throw new Error('无效会话标识');
+            return sid;
+          }),
+        ),
+      ];
+    }
+    return [];
+  })();
+
+  const acpSeatSubdirs: string[] = [];
+  if (effectiveAcpRoots.length > 0 && effectiveSessionIds.length > 0) {
+    for (const acpBase of effectiveAcpRoots) {
+      for (const sid of effectiveSessionIds) {
+        const hashDir = agySessionHashDir(sid);
+        const resolvedSubdir = await canonicalizeAllowedRoot(join(acpBase, hashDir), {
+          allowMissing: true,
+        });
+        if (resolvedSubdir) acpSeatSubdirs.push(resolvedSubdir);
+      }
+    }
+  }
+
+  const policyRoots: string[] = [];
+  if (hasPerSeatPolicy && policyPerSeat!.length === 0) {
+    // Explicit empty per-seat override denies access for this seat.
+  } else {
+    for (const resolvedBase of validatedBaseDirs) {
+      const seatDir = await canonicalizeAllowedRoot(join(resolvedBase, seat), { allowMissing: true });
+      if (seatDir) policyRoots.push(seatDir);
+    }
+    if (policyPerSeat && policyPerSeat.length > 0) {
+      for (const explicit of policyPerSeat) {
+        const resolved = await canonicalizeAllowedRoot(explicit, { allowMissing: false });
+        if (resolved) policyRoots.push(resolved);
+      }
+    }
+  }
+  policyRoots.push(...acpSeatSubdirs);
   const uniquePolicyRoots = [...new Set(policyRoots)];
 
   const rawProfileRoots = options?.profileAllowedRoots;
+  const profileRootsExplicit = rawProfileRoots !== undefined;
   const hasProfileRoots = Boolean(rawProfileRoots && rawProfileRoots.length > 0);
   const uniqueProfileRoots: string[] = [];
   if (hasProfileRoots) {
@@ -288,11 +448,15 @@ export async function resolveAgyAllowedRoots(
         }
       }
       targetRoots = uniqueProfileRoots;
+    } else if (profileRootsExplicit && !hasProfileAcpRoots && optionSessionIds === undefined) {
+      targetRoots = [];
     } else {
       targetRoots = uniquePolicyRoots;
     }
-  } else if (hasProfileRoots) {
-    targetRoots = uniqueProfileRoots;
+  } else if (profileRootsExplicit) {
+    targetRoots = [...new Set([...uniqueProfileRoots, ...acpSeatSubdirs])];
+  } else if (hasProfileAcpRoots || optionSessionIds !== undefined) {
+    targetRoots = [...new Set(acpSeatSubdirs)];
   } else {
     const fallback = await canonicalizeAllowedRoot(join(defaultBaseDir, seat), {
       allowMissing: true,
@@ -314,7 +478,25 @@ export async function resolveAgyAllowedRoots(
     if (policy?.perSeatRoots?.[other]) {
       collected.push(...policy.perSeatRoots[other]!);
     }
-    if (!hasPolicyForSeat && !options?.otherSeatRoots?.[other]?.length) {
+    const otherSids = [
+      ...(policy?.perSeatSessionIds?.[other] ?? []),
+      ...(options?.otherSeatSessionIds?.[other] ?? []),
+    ];
+    if (otherSids.length > 0 && effectiveAcpRoots.length > 0) {
+      for (const acpBase of effectiveAcpRoots) {
+        for (const sid of otherSids) {
+          if (typeof sid === 'string' && SAFE_ID_RE.test(sid)) {
+            collected.push(join(acpBase, agySessionHashDir(sid)));
+          }
+        }
+      }
+    }
+    if (
+      !hasPolicyForSeat &&
+      !hasProfileAcpRoots &&
+      optionSessionIds === undefined &&
+      !options?.otherSeatRoots?.[other]?.length
+    ) {
       collected.push(join(defaultBaseDir, other));
     }
     if (collected.length > 0) {
@@ -330,7 +512,7 @@ export async function resolveSessionDomainRoots(
   defaultOrcaRoot: string,
   policy?: AgyRootsPolicy | null,
 ): Promise<string[]> {
-  if (policy?.sessionDomainRoots && policy.sessionDomainRoots.length > 0) {
+  if (policy?.sessionDomainRoots !== undefined) {
     const resolved: string[] = [];
     for (const root of policy.sessionDomainRoots) {
       const canonical = await canonicalizeAllowedRoot(root, { allowMissing: false });
