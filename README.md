@@ -20,17 +20,19 @@ npm ci
 npm run typecheck
 npm test
 npm run build
+# 生成干净的插件暂存目录 dist-plugin/（仅包含 orca-plugin.json 与生产 dist/）
+npm run build -- --stage
 # 以下会另建 dist-mock/，不覆盖生产 dist/
 CHROMIUM_PATH=/path/to/chromium npm run test:ui
 # 本地合成演示：
 VITE_BUILD_MOCK=1 npm run dev
 ```
 
-合成演示地址为 `http://127.0.0.1:5173/src/ui/editor/index.html?mock=1` 或 `/src/ui/panel/index.html?mock=1`。生产构建会将 fixture 解析为禁用模块，不包含测试数据。`dist/` 与 `dist-mock/` 均被 `.gitignore` 忽略。
+合成演示地址为 `http://127.0.0.1:5173/src/ui/editor/index.html?mock=1` 或 `/src/ui/panel/index.html?mock=1`。生产构建会将 fixture 解析为禁用模块，不包含测试数据。`dist/`、`dist-plugin/` 与 `dist-mock/` 均被 `.gitignore` 忽略。
 
 ## 真机核验清单（Orca >= 1.4.314）
 
-1. 在目标机运行 `orca plugin validate .`、`orca plugin inspect .` 与 `orca plugin dev watch .` 验证清单、类型与热加载。
+1. 在目标机运行 `node scripts/build.mjs --stage`（或 `npm run build -- --stage`）生成仅含 `orca-plugin.json` 与 `dist/` 的干净暂存目录，再执行 `orca plugin validate dist-plugin`、`orca plugin inspect dist-plugin` 与 `orca plugin check dist-plugin` 验证清单、产物与静态检查；本地热加载可使用 `orca plugin dev watch dist-plugin`。
 2. 验证 `ui: "html"` 面板、隔离的 `customEditors` Webview、`window.orca.plugin.request/on`、状态栏更新，以及手动打开 `.seatview` 锚点文件的宽画布交互（无 `workspace:write` 时不自动创建或打开文件）。
 3. 在经批准的副本与源上验证 `node:sqlite` 只读访问**真实活跃 WAL** 的并发安全性；禁止对源库执行 checkpoint 或使用 `immutable=1`。
 4. 核验 `agent.status.changed` 事件字段（`state`、`sessionId`、`workspaceId`、`terminalId`、`receivedAt`）及其业务语义。
