@@ -18,7 +18,6 @@ export interface EventPageRequest {
 export interface EventPageResult {
   events: EventRow[];
   nextCursor: string | null;
-  lastSeq?: number | null;
   hasMore: boolean;
   resetRequired: boolean;
 }
@@ -131,8 +130,7 @@ export function readIpcEventPage(store: EventStore, input?: EventsPageRequest): 
     next_cursor: result.nextCursor,
     last_seq: result.resetRequired
       ? null
-      : (result.lastSeq ??
-        (result.events.length > 0 ? (result.events[result.events.length - 1].seq ?? null) : null)),
+      : (result.events.at(-1)?.seq ?? (result.nextCursor ? decodeEventCursor(result.nextCursor).seq : null)),
     has_more: result.hasMore,
     reset_required: result.resetRequired,
   };
@@ -169,7 +167,7 @@ export class EventPaginationService {
   readPage(request: EventPageRequest = {}): EventPageResult {
     const store = this.getStore();
     if (!store) {
-      return { events: [], nextCursor: null, lastSeq: null, hasMore: false, resetRequired: false };
+      return { events: [], nextCursor: null, hasMore: false, resetRequired: false };
     }
     return store.readPage(request);
   }

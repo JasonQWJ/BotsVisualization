@@ -434,7 +434,7 @@ CREATE INDEX IF NOT EXISTS idx_baselines_seq ON baselines(as_of_seq DESC);`);
         boundedGaps.push(gap);
         gapAccumBytes += addedBytes;
       }
-      return { events: boundedGaps, nextCursor: null, lastSeq: null, hasMore, resetRequired: true };
+      return { events: boundedGaps, nextCursor: null, hasMore, resetRequired: true };
     }
 
     let rows: Record<string, unknown>[];
@@ -493,7 +493,6 @@ CREATE INDEX IF NOT EXISTS idx_baselines_seq ON baselines(as_of_seq DESC);`);
     return {
       events: pageEvents,
       nextCursor,
-      lastSeq,
       hasMore,
       resetRequired: false,
     };

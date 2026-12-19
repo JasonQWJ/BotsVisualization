@@ -89,11 +89,20 @@ function hasColumns(
   return required.every(col => set.has(col));
 }
 
+export interface ScanAgyProtobufOptions {
+  sourceInstance?: string;
+  seat?: SeatId;
+  maxEvents?: number;
+  maxBytes?: number;
+  allowZeroOnBudgetExceeded?: boolean;
+}
+
 export async function scanAgyProtobuf(
   file: string,
   roots: string[],
   profile: AgyProtobufProfile,
   cursor: Cursor | null = null,
+  options?: ScanAgyProtobufOptions,
 ) {
   const db = await openReadOnly(file, roots);
   try {
@@ -105,20 +114,30 @@ export async function scanAgyProtobuf(
       throw Object.assign(new Error('映射字段缺失'), { code: 'SCHEMA_MISMATCH' });
     }
 
+    const effectiveMaxEvents = Math.min(
+      MAX_BATCH_EVENTS,
+      Math.max(1, Math.floor(options?.maxEvents ?? MAX_BATCH_EVENTS)),
+    );
+    const effectiveMaxBytes = Math.min(
+      MAX_BATCH_BYTES,
+      Math.max(1, Math.floor(options?.maxBytes ?? MAX_BATCH_BYTES)),
+    );
     const startIdx =
       cursor && typeof cursor.revision === 'number' && Number.isSafeInteger(cursor.revision)
         ? cursor.revision
         : null;
     const stmt =
       startIdx !== null
-        ? db.prepare('SELECT "idx", "data" FROM "gen_metadata" WHERE "idx" > ? ORDER BY "idx" ASC LIMIT 501')
-        : db.prepare('SELECT "idx", "data" FROM "gen_metadata" ORDER BY "idx" ASC LIMIT 501');
-    const rawRows = (startIdx !== null ? stmt.all(startIdx) : stmt.all()) as {
+        ? db.prepare('SELECT "idx", "data" FROM "gen_metadata" WHERE "idx" > ? ORDER BY "idx" ASC LIMIT ?')
+        : db.prepare('SELECT "idx", "data" FROM "gen_metadata" ORDER BY "idx" ASC LIMIT ?');
+    const rawRows = (
+      startIdx !== null ? stmt.all(startIdx, effectiveMaxEvents + 1) : stmt.all(effectiveMaxEvents + 1)
+    ) as {
       idx: unknown;
       data: unknown;
     }[];
 
-    const batch = rawRows.slice(0, MAX_BATCH_EVENTS);
+    const batch = rawRows.slice(0, effectiveMaxEvents);
     for (const row of batch) {
       if (typeof row.idx !== 'number' || !Number.isSafeInteger(row.idx)) {
         throw new Error('无效游标值；已停止且不推进游标');
@@ -193,6 +212,8 @@ export async function scanAgyProtobuf(
       typeof profile.sessionId === 'string' && SAFE_ID_RE.test(profile.sessionId)
         ? profile.sessionId
         : undefined;
+    const sourceInstance = options?.sourceInstance ?? 'agy';
+    const seat = options?.seat;
 
     for (const entry of parsedEntries) {
       const { idx, parsed, dedupKey } = entry;
@@ -200,12 +221,15 @@ export async function scanAgyProtobuf(
       const event: EventRow = {
         event_id: `agy:pb:${dedupKey}`,
         source: 'agy',
-        source_instance: 'agy',
+        source_instance: sourceInstance,
         source_key: dedupKey,
         type: 'usage',
         source_time: stepTimes?.finishedAt ?? stepTimes?.createdAt ?? null,
         observed_at: at,
-        entity_json: sessionId ? { session_id: sessionId } : {},
+        entity_json: {
+          ...(sessionId ? { session_id: sessionId } : {}),
+          ...(seat ? { agy_seat: seat } : {}),
+        },
         payload_redacted: {
           model: parsed.model,
           input_tokens: parsed.inputTokens,
@@ -231,7 +255,7 @@ export async function scanAgyProtobuf(
       };
       const eventBytes = Buffer.byteLength(JSON.stringify(event), 'utf8');
       const nextBytes = events.length === 0 ? eventBytes : accumulatedBytes + 1 + eventBytes;
-      if (events.length > 0 && nextBytes > MAX_BATCH_BYTES) {
+      if (nextBytes > effectiveMaxBytes && (events.length > 0 || options?.allowZeroOnBudgetExceeded)) {
         stoppedEarly = true;
         break;
       }
@@ -249,7 +273,9 @@ export async function scanAgyProtobuf(
       rows: events,
       events,
       nextCursor,
-      hasMore: rawRows.length > MAX_BATCH_EVENTS || stoppedEarly,
+      hasMore: rawRows.length > effectiveMaxEvents || stoppedEarly,
+      byteLength: accumulatedBytes,
+      byteCapped: stoppedEarly,
     };
   } finally {
     db.close();
@@ -334,42 +360,90 @@ export async function scanAgy(
   return { ...page, events: page.rows };
 }
 
+function mergeSeatRootOptions(
+  profile: AnyAgyProfile,
+  options?: ResolveAgyRootsOptions,
+): {
+  profileAllowedRoots: string[] | undefined;
+  acpSessionsRoots: string[] | undefined;
+  sessionIds: string[] | undefined;
+  combinedSessionIds: string[];
+  hasExplicitSessionIds: boolean;
+} {
+  const explicitEmptyProfileRoots =
+    (profile.allowedRoots !== undefined && profile.allowedRoots.length === 0 && !profile.allowedRoot) ||
+    (options?.profileAllowedRoots !== undefined && options.profileAllowedRoots.length === 0);
+  const hasExplicitProfileRoots =
+    profile.allowedRoot !== undefined ||
+    profile.allowedRoots !== undefined ||
+    options?.profileAllowedRoots !== undefined;
+  const combinedProfileRoots = explicitEmptyProfileRoots
+    ? []
+    : [
+        ...(profile.allowedRoot ? [profile.allowedRoot] : []),
+        ...(profile.allowedRoots ?? []),
+        ...(options?.profileAllowedRoots ?? []),
+      ];
+
+  const hasProfileAcpRoot = 'acpSessionsRoot' in profile && profile.acpSessionsRoot !== undefined;
+  const explicitEmptyAcpRoots =
+    options?.acpSessionsRoots !== undefined && options.acpSessionsRoots.length === 0;
+  const hasExplicitAcpRoots = hasProfileAcpRoot || options?.acpSessionsRoots !== undefined;
+  const combinedAcpRoots = explicitEmptyAcpRoots
+    ? []
+    : [
+        ...('acpSessionsRoot' in profile && profile.acpSessionsRoot ? [profile.acpSessionsRoot] : []),
+        ...(options?.acpSessionsRoots ?? []),
+      ];
+
+  const hasProfileSessionId = 'sessionId' in profile && profile.sessionId !== undefined;
+  const hasProfileSessionIds = 'sessionIds' in profile && profile.sessionIds !== undefined;
+  const explicitEmptySessionIds =
+    (hasProfileSessionIds && profile.sessionIds!.length === 0 && !hasProfileSessionId) ||
+    (options?.sessionIds !== undefined && options.sessionIds.length === 0);
+  const hasExplicitSessionIds =
+    hasProfileSessionId || hasProfileSessionIds || options?.sessionIds !== undefined;
+  const combinedSessionIds = explicitEmptySessionIds
+    ? []
+    : [
+        ...new Set([
+          ...('sessionId' in profile && profile.sessionId ? [profile.sessionId] : []),
+          ...('sessionIds' in profile && profile.sessionIds ? profile.sessionIds : []),
+          ...(options?.sessionIds ?? []),
+        ]),
+      ];
+
+  return {
+    profileAllowedRoots: hasExplicitProfileRoots ? combinedProfileRoots : undefined,
+    acpSessionsRoots: hasExplicitAcpRoots ? combinedAcpRoots : undefined,
+    sessionIds: hasExplicitSessionIds ? combinedSessionIds : undefined,
+    combinedSessionIds,
+    hasExplicitSessionIds,
+  };
+}
+
 export async function scanAgyForSeat(
   seat: SeatId,
   file: string,
   profile: AnyAgyProfile,
   options?: ResolveAgyRootsOptions & { cursor?: Cursor | null },
 ) {
-  const combinedProfileRoots = [
-    ...(profile.allowedRoot ? [profile.allowedRoot] : []),
-    ...(profile.allowedRoots ?? []),
-    ...(options?.profileAllowedRoots ?? []),
-  ];
-  const acpRoots =
-    'acpSessionsRoot' in profile && profile.acpSessionsRoot
-      ? [profile.acpSessionsRoot, ...(options?.acpSessionsRoots ?? [])]
-      : options?.acpSessionsRoots;
-  const sessionIds =
-    'mode' in profile && profile.mode === 'protobuf_v1'
-      ? [
-          ...(profile.sessionId ? [profile.sessionId] : []),
-          ...(profile.sessionIds ?? []),
-          ...(options?.sessionIds ?? []),
-        ]
-      : options?.sessionIds;
-  const hasExplicitProfileRoots =
-    profile.allowedRoot !== undefined ||
-    profile.allowedRoots !== undefined ||
-    options?.profileAllowedRoots !== undefined;
-
+  const merged = mergeSeatRootOptions(profile, options);
   const roots = await resolveAgyAllowedRoots(seat, {
     ...options,
-    profileAllowedRoots: hasExplicitProfileRoots ? combinedProfileRoots : undefined,
-    acpSessionsRoots: acpRoots,
-    sessionIds,
+    profileAllowedRoots: merged.profileAllowedRoots,
+    acpSessionsRoots: merged.acpSessionsRoots,
+    sessionIds: merged.sessionIds,
   });
   if (roots.length === 0) {
     throw new Error('AGY 白名单根目录未就绪或路径被拒绝');
+  }
+  if ('mode' in profile && profile.mode === 'protobuf_v1') {
+    const page = await scanAgyProtobuf(file, roots, profile, options?.cursor ?? null, {
+      sourceInstance: `agy-${seat}`,
+      seat,
+    });
+    return { ...page, rows: page.events };
   }
   const page = await scanAgy(file, roots, profile, options?.cursor ?? null);
   const events = page.events.map(e => ({
@@ -391,25 +465,20 @@ export async function scanAgySessionsForSeat(
   nextCursor: AgyDirCursor;
   hasMore: boolean;
 }> {
-  const profileSids = [
-    ...(profile.sessionId ? [profile.sessionId] : []),
-    ...(profile.sessionIds ?? []),
-    ...(options?.sessionIds ?? []),
-  ];
-  const acpRoots = [
-    ...(profile.acpSessionsRoot ? [profile.acpSessionsRoot] : []),
-    ...(options?.acpSessionsRoots ?? []),
-  ];
-  const uniqueSids = [...new Set(profileSids.length > 0 ? profileSids : (options?.policy?.perSeatSessionIds?.[seat] ?? []))];
+  const merged = mergeSeatRootOptions(profile, options);
   const roots = await resolveAgyAllowedRoots(seat, {
     ...options,
-    acpSessionsRoots: acpRoots.length > 0 ? acpRoots : undefined,
-    sessionIds: uniqueSids.length > 0 ? uniqueSids : undefined,
+    profileAllowedRoots: merged.profileAllowedRoots,
+    acpSessionsRoots: merged.acpSessionsRoots,
+    sessionIds: merged.sessionIds,
   });
   if (roots.length === 0) {
     throw new Error('AGY 白名单根目录未就绪或路径被拒绝');
   }
 
+  const uniqueSids = merged.hasExplicitSessionIds
+    ? merged.combinedSessionIds
+    : [...new Set(options?.policy?.perSeatSessionIds?.[seat] ?? [])];
   const hashToSessionId = new Map<string, string>();
   for (const sid of uniqueSids) {
     hashToSessionId.set(agySessionHashDir(sid), sid);
@@ -422,9 +491,11 @@ export async function scanAgySessionsForSeat(
   const events: EventRow[] = [];
   let accumulatedBytes = 0;
   let hasMore = false;
+  let budgetExhausted = false;
   let lastFingerprint = profile.fingerprint;
 
   for (const sessionRoot of [...roots].sort()) {
+    if (budgetExhausted) break;
     const convDir = join(sessionRoot, 'conversations');
     let dirStat;
     try {
@@ -437,8 +508,12 @@ export async function scanAgySessionsForSeat(
     const sid = hashToSessionId.get(path.basename(sessionRoot));
 
     for (const fileName of entries) {
-      if (events.length >= MAX_BATCH_EVENTS) {
+      const remainingEvents = MAX_BATCH_EVENTS - events.length;
+      const remainingBytes =
+        events.length === 0 ? MAX_BATCH_BYTES : MAX_BATCH_BYTES - accumulatedBytes - 1;
+      if (remainingEvents <= 0 || remainingBytes <= 0) {
         hasMore = true;
+        budgetExhausted = true;
         break;
       }
       const dbFile = join(convDir, fileName);
@@ -457,33 +532,32 @@ export async function scanAgySessionsForSeat(
         roots,
         { ...profile, sessionId: sid },
         fileCursor,
+        {
+          sourceInstance: `agy-${seat}`,
+          seat,
+          maxEvents: remainingEvents,
+          maxBytes: remainingBytes,
+          allowZeroOnBudgetExceeded: events.length > 0,
+        },
       );
       lastFingerprint = page.fingerprint;
 
-      let stoppedEarly = false;
-      for (const e of page.events) {
-        const tagged: EventRow = {
-          ...e,
-          source_instance: `agy-${seat}`,
-          entity_json: { ...e.entity_json, agy_seat: seat },
-        };
-        const eventBytes = Buffer.byteLength(JSON.stringify(tagged), 'utf8');
-        const nextBytes = events.length === 0 ? eventBytes : accumulatedBytes + 1 + eventBytes;
-        if (events.length >= MAX_BATCH_EVENTS || (events.length > 0 && nextBytes > MAX_BATCH_BYTES)) {
-          stoppedEarly = true;
-          hasMore = true;
-          break;
-        }
-        events.push(tagged);
-        accumulatedBytes = nextBytes;
-      }
-      if (stoppedEarly) {
-        break;
+      if (page.events.length > 0) {
+        const hadEvents = events.length > 0;
+        events.push(...page.events);
+        accumulatedBytes = hadEvents
+          ? accumulatedBytes + 1 + page.byteLength
+          : page.byteLength;
       }
       nextFiles[fileKey] = page.nextCursor;
       if (page.hasMore) hasMore = true;
+      if (page.byteCapped || events.length >= MAX_BATCH_EVENTS || accumulatedBytes >= MAX_BATCH_BYTES) {
+        hasMore = true;
+        budgetExhausted = true;
+        break;
+      }
     }
-    if (hasMore && events.length >= MAX_BATCH_EVENTS) break;
+    if (budgetExhausted) break;
   }
 
   return {

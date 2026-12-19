@@ -46,6 +46,7 @@ import {
   type CheckpointRow,
   type EventRow,
   type EventsPageRequest,
+  type GapPayload,
   type LinkRow,
   type SeatId,
   type Snapshot,
@@ -146,6 +147,104 @@ function publish(orca: Host) {
   } catch {}
 }
 
+function fitSnapshotEvents(
+  projected: Snapshot,
+  openGaps: GapPayload[],
+  keepMode: 'tail' | 'head',
+  projectFilter: string | null,
+  initialHasMore: boolean,
+  resetRequired: boolean,
+  fallbackTailSeq: number | null,
+): Snapshot {
+  const encodeNextCursor = (events: EventRow[]): string | null => {
+    if (resetRequired) return null;
+    const seq = events.at(-1)?.seq ?? fallbackTailSeq;
+    return seq !== null && Number.isSafeInteger(seq) && seq > 0
+      ? encodeEventCursor(seq, projectFilter ?? undefined)
+      : null;
+  };
+
+  const full: Snapshot = {
+    ...projected,
+    open_gaps: openGaps,
+    next_cursor: encodeNextCursor(projected.events),
+    has_more: initialHasMore,
+    reset_required: resetRequired,
+  };
+  if (Buffer.byteLength(JSON.stringify(full), 'utf8') <= SNAPSHOT_LIMIT_BYTES) {
+    return assertSnapshotSize(full);
+  }
+
+  const worstCursor = resetRequired
+    ? null
+    : encodeEventCursor(Number.MAX_SAFE_INTEGER, projectFilter ?? undefined);
+  const baseObj: Snapshot = {
+    ...projected,
+    events: [],
+    open_gaps: openGaps,
+    next_cursor: worstCursor,
+    has_more: true,
+    reset_required: resetRequired,
+  };
+  if (
+    baseObj.unlinked &&
+    baseObj.unlinked.length > 0 &&
+    Buffer.byteLength(JSON.stringify(baseObj), 'utf8') > SNAPSHOT_LIMIT_BYTES
+  ) {
+    const emptyUnlinkedBytes = Buffer.byteLength(
+      JSON.stringify({ ...baseObj, unlinked: [] }),
+      'utf8',
+    );
+    const unlinkedBudget = Math.max(0, SNAPSHOT_LIMIT_BYTES - emptyUnlinkedBytes);
+    const keptUnlinked: NonNullable<Snapshot['unlinked']> = [];
+    let unlinkedBytes = 0;
+    for (let i = baseObj.unlinked.length - 1; i >= 0; i--) {
+      const entry = baseObj.unlinked[i];
+      const entryBytes = Buffer.byteLength(JSON.stringify(entry), 'utf8');
+      const next = keptUnlinked.length === 0 ? entryBytes : unlinkedBytes + 1 + entryBytes;
+      if (next > unlinkedBudget) break;
+      keptUnlinked.push(entry);
+      unlinkedBytes = next;
+    }
+    baseObj.unlinked = keptUnlinked.reverse();
+  }
+
+  const baseBytes = Buffer.byteLength(JSON.stringify(baseObj), 'utf8');
+  const budget = Math.max(0, SNAPSHOT_LIMIT_BYTES - baseBytes);
+  const kept: EventRow[] = [];
+  let usedBytes = 0;
+
+  if (keepMode === 'tail') {
+    for (let i = projected.events.length - 1; i >= 0; i--) {
+      const ev = projected.events[i];
+      const evBytes = Buffer.byteLength(JSON.stringify(ev), 'utf8');
+      const next = kept.length === 0 ? evBytes : usedBytes + 1 + evBytes;
+      if (next > budget) break;
+      kept.push(ev);
+      usedBytes = next;
+    }
+    kept.reverse();
+  } else {
+    for (let i = 0; i < projected.events.length; i++) {
+      const ev = projected.events[i];
+      const evBytes = Buffer.byteLength(JSON.stringify(ev), 'utf8');
+      const next = kept.length === 0 ? evBytes : usedBytes + 1 + evBytes;
+      if (next > budget) break;
+      kept.push(ev);
+      usedBytes = next;
+    }
+  }
+
+  const bounded: Snapshot = {
+    ...baseObj,
+    events: kept,
+    next_cursor: encodeNextCursor(kept),
+    has_more: true,
+    reset_required: resetRequired,
+  };
+  return assertSnapshotSize(bounded);
+}
+
 export function buildSnapshot(
   eventStore: EventStore | null,
   sources: SourceHealth[],
@@ -175,13 +274,16 @@ export function buildSnapshot(
       maxBytes: SNAPSHOT_LIMIT_BYTES - SNAPSHOT_PAGE_MARGIN_BYTES,
     });
     const projected = project(page.events, links, sources, at, snapshotVersion);
-    return assertSnapshotSize({
-      ...projected,
-      open_gaps: openGaps,
-      next_cursor: page.nextCursor,
-      has_more: page.hasMore,
-      reset_required: page.resetRequired,
-    });
+    const fallbackSeq = page.nextCursor ? null : (input?.after_seq ?? null);
+    return fitSnapshotEvents(
+      projected,
+      openGaps,
+      'head',
+      projectFilter,
+      page.hasMore,
+      page.resetRequired,
+      fallbackSeq,
+    );
   }
 
   const rawEvents = eventStore?.recent(1500) ?? [];
@@ -189,25 +291,61 @@ export function buildSnapshot(
     ? rawEvents.filter(e => e.entity_json.project_id === projectFilter || e.type === 'gap')
     : rawEvents;
   const projected = project(events, links, sources, at, snapshotVersion);
-  const lastEventSeq = rawEvents.at(-1)?.seq;
-  const maxSeq = eventStore?.seqBounds().maxSeq ?? null;
-  const tailSeq = lastEventSeq ?? maxSeq;
-  const nextCursor =
-    tailSeq !== null && Number.isSafeInteger(tailSeq) && tailSeq > 0
-      ? encodeEventCursor(tailSeq, projectFilter ?? undefined)
-      : null;
+  const bounds = eventStore?.seqBounds() ?? { minSeq: null, maxSeq: null, prunedThroughSeq: 0 };
+  const truncatedByRecentCap =
+    rawEvents.length === 1500 &&
+    bounds.minSeq !== null &&
+    (rawEvents[0]?.seq ?? 0) > bounds.minSeq;
+  const lastEventSeq = rawEvents.at(-1)?.seq ?? null;
+  const tailSeq = lastEventSeq ?? bounds.maxSeq;
 
-  return assertSnapshotSize({
-    ...projected,
-    open_gaps: openGaps,
-    next_cursor: nextCursor,
-    has_more: false,
-    reset_required: false,
-  });
+  return fitSnapshotEvents(
+    projected,
+    openGaps,
+    'tail',
+    projectFilter,
+    truncatedByRecentCap,
+    false,
+    tailSeq,
+  );
 }
 
 function snapshot(input?: SnapshotRequest) {
   return buildSnapshot(store, [...health.values()], version, now(), input);
+}
+
+export function saveCompactBaseline(
+  eventStore: EventStore,
+  sources: SourceHealth[],
+  snapshotVersion: number,
+  at: string,
+): { saved: boolean; baseline_id: string | null; byte_length: number; pruned: number; mode: string; as_of_seq: number | null } {
+  const maxSeq = eventStore.seqBounds().maxSeq;
+  if (maxSeq === null) {
+    return { saved: false, baseline_id: null, byte_length: 0, pruned: 0, mode: 'normal', as_of_seq: null };
+  }
+  const rawEvents = eventStore.recent(1500);
+  const links = eventStore.links();
+  const openGaps = eventStore.openGaps();
+  const projected = project(rawEvents, links, sources, at, snapshotVersion);
+  const compact = {
+    version: projected.version,
+    generated_at: projected.generated_at,
+    mode: projected.mode,
+    as_of_seq: maxSeq,
+    event_count: rawEvents.length,
+    seats: projected.seats,
+    nodes: projected.nodes.slice(0, 100),
+    edges: projected.edges.slice(0, 100),
+    sources: projected.sources,
+    open_gaps: openGaps,
+  };
+  const saved = eventStore.saveBaseline({
+    as_of_seq: maxSeq,
+    generated_at: at,
+    snapshot: compact as unknown as Record<string, unknown>,
+  });
+  return { ...saved, as_of_seq: maxSeq };
 }
 
 function maybeSaveBaseline(force = false) {
@@ -216,28 +354,14 @@ function maybeSaveBaseline(force = false) {
   if (!force && ts - lastBaselineAt < BASELINE_INTERVAL_MS) return;
   const maxSeq = store.seqBounds().maxSeq;
   if (maxSeq === null || maxSeq <= lastBaselineSeq) return;
-  const at = now();
-  const snap = buildSnapshot(store, [...health.values()], version, at);
-  const compact = {
-    version: snap.version,
-    generated_at: snap.generated_at,
-    mode: snap.mode,
-    as_of_seq: maxSeq,
-    event_count: snap.events.length,
-    seats: snap.seats,
-    nodes: snap.nodes.slice(0, 100),
-    edges: snap.edges.slice(0, 100),
-    sources: snap.sources,
-    open_gaps: snap.open_gaps ?? [],
-  };
-  const saved = store.saveBaseline({
-    as_of_seq: maxSeq,
-    generated_at: at,
-    snapshot: compact as unknown as Record<string, unknown>,
-  });
-  if (saved.saved) {
-    lastBaselineAt = ts;
-    lastBaselineSeq = maxSeq;
+  try {
+    const saved = saveCompactBaseline(store, [...health.values()], version, now());
+    if (saved.saved && saved.as_of_seq !== null) {
+      lastBaselineAt = ts;
+      lastBaselineSeq = saved.as_of_seq;
+    }
+  } catch {
+    // Baseline errors must never abort collector ticks or shutdown heartbeat writes.
   }
 }
 
@@ -441,6 +565,9 @@ async function scanOne(
         otherSeatRoots,
         otherSeatSessionIds,
       });
+      if (roots.length === 0) {
+        throw new Error('AGY 白名单根目录未就绪或路径被拒绝');
+      }
     } else {
       file = typeof cfg.file === 'string' ? cfg.file : '';
       if (!file) throw new Error('AGY 文件未配置');
@@ -506,6 +633,7 @@ async function scanOne(
         const seat = name.slice(4) as SeatId;
         return scanAgySessionsForSeat(seat, cfg as unknown as AgyProtobufProfile, {
           policy,
+          profileAllowedRoots: profileAllowedRoots(cfg),
           acpSessionsRoots:
             typeof cfg.acpSessionsRoot === 'string' ? [cfg.acpSessionsRoot] : undefined,
           sessionIds: profileSessionIds(cfg),
@@ -762,8 +890,12 @@ export async function deactivate() {
   if (timer) clearTimeout(timer);
   if (store) {
     try {
-      maybeSaveBaseline(true);
-      saveHeartbeat(true);
+      try {
+        maybeSaveBaseline(true);
+      } catch {}
+      try {
+        saveHeartbeat(true);
+      } catch {}
     } finally {
       store.close();
       store = null;

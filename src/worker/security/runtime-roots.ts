@@ -403,8 +403,9 @@ export async function resolveAgyAllowedRoots(
   }
 
   const policyRoots: string[] = [];
-  if (hasPerSeatPolicy && policyPerSeat!.length === 0) {
-    // Explicit empty per-seat override denies access for this seat.
+  const explicitPerSeatDeny = hasPerSeatPolicy && policyPerSeat!.length === 0;
+  if (explicitPerSeatDeny) {
+    // Explicit empty per-seat override denies access for this seat (including ACP subdirs).
   } else {
     for (const resolvedBase of validatedBaseDirs) {
       const seatDir = await canonicalizeAllowedRoot(join(resolvedBase, seat), { allowMissing: true });
@@ -416,8 +417,8 @@ export async function resolveAgyAllowedRoots(
         if (resolved) policyRoots.push(resolved);
       }
     }
+    policyRoots.push(...acpSeatSubdirs);
   }
-  policyRoots.push(...acpSeatSubdirs);
   const uniquePolicyRoots = [...new Set(policyRoots)];
 
   const rawProfileRoots = options?.profileAllowedRoots;
@@ -437,7 +438,9 @@ export async function resolveAgyAllowedRoots(
 
   const defaultBaseDir = options?.defaultBaseDir ?? join(homedir(), '.agent-homes');
   let targetRoots: string[];
-  if (hasPolicyForSeat) {
+  if (profileRootsExplicit && uniqueProfileRoots.length === 0) {
+    targetRoots = [];
+  } else if (hasPolicyForSeat) {
     if (hasProfileRoots) {
       for (const pRoot of uniqueProfileRoots) {
         const contained = uniquePolicyRoots.some(
@@ -448,13 +451,11 @@ export async function resolveAgyAllowedRoots(
         }
       }
       targetRoots = uniqueProfileRoots;
-    } else if (profileRootsExplicit && !hasProfileAcpRoots && optionSessionIds === undefined) {
-      targetRoots = [];
     } else {
       targetRoots = uniquePolicyRoots;
     }
-  } else if (profileRootsExplicit) {
-    targetRoots = [...new Set([...uniqueProfileRoots, ...acpSeatSubdirs])];
+  } else if (hasProfileRoots) {
+    targetRoots = uniqueProfileRoots;
   } else if (hasProfileAcpRoots || optionSessionIds !== undefined) {
     targetRoots = [...new Set(acpSeatSubdirs)];
   } else {
