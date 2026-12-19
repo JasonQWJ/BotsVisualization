@@ -2,6 +2,13 @@ import React, { useEffect, useMemo, useState } from 'react';
 import type { SourceHealth } from '../../protocol';
 import { useCockpit, connect } from '../store/cockpit-store';
 import { zh } from '../locales/zh-CN';
+import {
+  buildSeatTelemetryMap,
+  formatCompactTokens,
+  formatQuotaFraction,
+  formatRatePct,
+  formatTps,
+} from '../telemetry';
 
 const labels: Record<string, string> = {
   working: '执行中',
@@ -43,7 +50,7 @@ function classifySource(source: SourceHealth): ClassifiedSource {
 }
 
 export function App() {
-  const { snapshot, error, open, refresh } = useCockpit();
+  const { snapshot, error, resetNotice, open, refresh } = useCockpit();
   const [notice, setNotice] = useState('');
 
   useEffect(() => connect('panel'), []);
@@ -81,11 +88,36 @@ export function App() {
     };
   }, [snapshot]);
 
-  const gapCount = useMemo(
+  const openGapCount = snapshot?.open_gaps?.length ?? 0;
+  const closedGapCount = useMemo(
     () =>
       (snapshot?.events ?? []).filter(e => e.evidence_type === 'gap' || e.type === 'gap').length,
     [snapshot],
   );
+
+  const seatTelemetryMap = useMemo(
+    () =>
+      snapshot
+        ? buildSeatTelemetryMap({
+            events: snapshot.events,
+            links: snapshot.links ?? [],
+            seats: snapshot.seats,
+            fallbackSeats: snapshot.seats,
+            atIso: snapshot.generated_at,
+            isReplay: false,
+          })
+        : new Map(),
+    [snapshot],
+  );
+
+  const gapPillText =
+    openGapCount > 0 && closedGapCount > 0
+      ? `进行中缺口 ${openGapCount} 处 · 历史缺口 ${closedGapCount} 处 · 非空闲`
+      : openGapCount > 0
+        ? `进行中缺口 ${openGapCount} 处 · 非空闲`
+        : closedGapCount > 0
+          ? `含 ${closedGapCount} 处采集/保留缺口 · 非空闲`
+          : null;
 
   return (
     <main className="panel">
@@ -99,6 +131,11 @@ export function App() {
       {error && (
         <p role="alert" className="warning">
           {error}
+        </p>
+      )}
+      {resetNotice && (
+        <p role="status" className="panel-reset-pill">
+          {resetNotice}
         </p>
       )}
       {health.total > 0 && (
@@ -148,9 +185,12 @@ export function App() {
           )}
         </section>
       )}
-      {gapCount > 0 && (
-        <p className="panel-gap-pill" role="status">
-          含 {gapCount} 处采集/保留缺口 · 非空闲
+      {gapPillText && (
+        <p
+          className={`panel-gap-pill${openGapCount > 0 ? ' panel-gap-open' : ''}`}
+          role="status"
+        >
+          {gapPillText}
         </p>
       )}
       <div className="need-box">
@@ -158,25 +198,45 @@ export function App() {
         <strong>{incomplete && known === 0 ? '未知' : `${incomplete ? '≥' : ''}${known}`}</strong>
       </div>
       <div className="capsules">
-        {snapshot?.seats.map(s => (
-          <div className="capsule" data-state={s.state} key={s.id}>
-            <div className="capsule-ident">
-              <b className="capsule-id">{s.id}</b>
-              <small className="capsule-role">{s.role}</small>
+        {snapshot?.seats.map(s => {
+          const t = seatTelemetryMap.get(s.id);
+          return (
+            <div className="capsule" data-state={s.state} key={s.id}>
+              <div className="capsule-main">
+                <div className="capsule-ident">
+                  <b className="capsule-id">{s.id}</b>
+                  <small className="capsule-role">{s.role}</small>
+                </div>
+                <div className="capsule-badges">
+                  <span className={`state-pill state-${s.state}`}>{labels[s.state] ?? '未知'}</span>
+                  {s.needs_you !== null && s.needs_you > 0 && (
+                    <em className="needs-pill" aria-label={`需要你 ${s.needs_you}`}>
+                      待办 {s.needs_you}
+                    </em>
+                  )}
+                  {s.qa_applicable && s.qa_round !== null && (
+                    <i className="qa-pill">QA {s.qa_round}/2</i>
+                  )}
+                </div>
+              </div>
+              <div className="capsule-telemetry">
+                {t?.model && <span className="capsule-model">{t.model}</span>}
+                <span>
+                  {t?.totalTokens !== null && t?.totalTokens !== undefined
+                    ? `${formatCompactTokens(t.totalTokens)} tok`
+                    : '— tok'}
+                </span>
+                {t?.cacheHitRate !== null && t?.cacheHitRate !== undefined && (
+                  <span>缓存 {formatRatePct(t.cacheHitRate)}</span>
+                )}
+                {t?.tokensPerSec !== null && t?.tokensPerSec !== undefined && (
+                  <span>{formatTps(t.tokensPerSec)}</span>
+                )}
+                <span>额度 {formatQuotaFraction(t?.quotaFraction ?? s.quota_fraction, 'short')}</span>
+              </div>
             </div>
-            <div className="capsule-badges">
-              <span className={`state-pill state-${s.state}`}>{labels[s.state] ?? '未知'}</span>
-              {s.needs_you !== null && s.needs_you > 0 && (
-                <em className="needs-pill" aria-label={`需要你 ${s.needs_you}`}>
-                  待办 {s.needs_you}
-                </em>
-              )}
-              {s.qa_applicable && s.qa_round !== null && (
-                <i className="qa-pill">QA {s.qa_round}/2</i>
-              )}
-            </div>
-          </div>
-        ))}
+          );
+        })}
       </div>
       <button type="button" className="primary" onClick={async () => setNotice(await open())}>
         打开主区指挥台

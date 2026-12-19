@@ -2,6 +2,7 @@ import {
   SEATS,
   type Confidence,
   type EventRow,
+  type GapPayload,
   type GraphEdge,
   type GraphNode,
   type JsonValue,
@@ -21,6 +22,7 @@ export interface GapInterval {
   toIso: string;
   durationMs: number;
   isPointFallback: boolean;
+  isOpen: boolean;
   reason: string | null;
   category: GapCategory;
   badgeLabel: string;
@@ -46,6 +48,9 @@ export interface InspectorSubject {
   primaryGap: GapInterval | null;
   secondaryActiveGaps: GapInterval[];
   hasSubject: boolean;
+  notOccurredYet: boolean;
+  futureLabel: string | null;
+  futureObservedAt: string | null;
 }
 
 export interface RelatedLink {
@@ -135,6 +140,10 @@ export function isGapEvent(event: EventRow): boolean {
   return event.evidence_type === 'gap' || event.type === 'gap';
 }
 
+export function isOpenGapEvent(event: EventRow): boolean {
+  return event.payload_redacted?.open === true || event.source_key === 'open_gap';
+}
+
 export function formatDuration(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) return '瞬时标记';
   if (ms < 60_000) return `${Math.max(1, Math.round(ms / 1000))}s`;
@@ -172,6 +181,7 @@ interface RawGapBounds {
   toIso: string;
   durationMs: number;
   isPointFallback: boolean;
+  isOpen: boolean;
   reason: string | null;
   category: GapCategory;
   badgeLabel: string;
@@ -226,11 +236,92 @@ function classifyGapReason(reason: string | null): {
   };
 }
 
+export function materializeOpenGapEvents(
+  openGaps: GapPayload[] | undefined,
+  generatedAtIso?: string,
+  existingEvents?: EventRow[],
+): EventRow[] {
+  if (!openGaps?.length) return [];
+
+  const existingClosedSignatures = new Set<string>();
+  for (const event of existingEvents ?? []) {
+    if (!isGapEvent(event)) continue;
+    const p = event.payload_redacted ?? {};
+    const fromMs = parseFiniteTime(p.from);
+    const toMs = parseFiniteTime(p.to);
+    const reason = typeof p.reason === 'string' && p.reason.trim() ? p.reason.trim() : '';
+    if (fromMs !== null && toMs !== null && reason) {
+      existingClosedSignatures.add(`${reason}|${fromMs}|${toMs}`);
+    }
+  }
+
+  const fallbackMs = parseFiniteTime(generatedAtIso) ?? Date.now();
+  const result: EventRow[] = [];
+
+  openGaps.forEach((gap, idx) => {
+    const reason =
+      typeof gap.reason === 'string' && gap.reason.trim()
+        ? gap.reason.trim()
+        : 'collector_unobserved';
+    const parsedFrom = parseFiniteTime(gap.from);
+    const parsedTo = parseFiniteTime(gap.to);
+    const effectiveToMs = parsedTo ?? fallbackMs ?? parsedFrom ?? Date.now();
+    const effectiveFromMs = parsedFrom ?? effectiveToMs;
+    const normalizedFromMs = Math.min(effectiveFromMs, effectiveToMs);
+    const normalizedToMs = Math.max(effectiveFromMs, effectiveToMs);
+
+    if (parsedTo !== null && existingClosedSignatures.has(`${reason}|${normalizedFromMs}|${normalizedToMs}`)) {
+      return;
+    }
+
+    const effectiveFromIso = new Date(normalizedFromMs).toISOString();
+    const effectiveToIso = new Date(normalizedToMs).toISOString();
+    const sourceInstance =
+      reason === 'capacity_pause'
+        ? 'capacity'
+        : reason === 'retention_trim'
+          ? 'retention'
+          : 'collector';
+
+    const payload: Record<string, JsonValue> = {
+      from: effectiveFromIso,
+      to: gap.to ?? null,
+      effective_to: effectiveToIso,
+      open: true,
+      reason,
+    };
+    if (typeof gap.first_seq === 'number' && Number.isFinite(gap.first_seq)) {
+      payload.first_seq = gap.first_seq;
+    }
+    if (typeof gap.last_seq === 'number' && Number.isFinite(gap.last_seq)) {
+      payload.last_seq = gap.last_seq;
+    }
+
+    result.push({
+      event_id: `open-gap:${idx}:${reason}:${effectiveFromIso}`,
+      source: 'observer',
+      source_instance: sourceInstance,
+      source_key: 'open_gap',
+      type: 'gap',
+      source_time: gap.from ?? null,
+      observed_at: effectiveToIso,
+      entity_json: {},
+      payload_redacted: payload,
+      evidence_type: 'gap',
+      confidence: 'unknown',
+      source_version: null,
+    });
+  });
+
+  return result;
+}
+
 export function parseRawGap(event: EventRow): RawGapBounds {
   const observedMs = parseFiniteTime(event.observed_at) ?? 0;
   const payload = event.payload_redacted ?? {};
+  const isOpen = isOpenGapEvent(event);
   const parsedFrom = parseFiniteTime(payload.from);
-  const parsedTo = parseFiniteTime(payload.to);
+  const parsedTo = parseFiniteTime(payload.to) ?? parseFiniteTime(payload.effective_to);
   const rawFrom = parsedFrom ?? observedMs;
   const rawTo = parsedTo ?? observedMs;
   const fromMs = Math.min(rawFrom, rawTo);
@@ -238,9 +329,19 @@ export function parseRawGap(event: EventRow): RawGapBounds {
   const durationMs = Math.max(0, toMs - fromMs);
   const rawReason = payload.reason;
   const reason = typeof rawReason === 'string' && rawReason.trim() ? rawReason.trim() : null;
-  const { category, badgeLabel, detailLabel } = classifyGapReason(reason);
-  const firstSeq = typeof payload.first_seq === 'number' && Number.isFinite(payload.first_seq) ? payload.first_seq : null;
-  const lastSeq = typeof payload.last_seq === 'number' && Number.isFinite(payload.last_seq) ? payload.last_seq : null;
+  const base = classifyGapReason(reason);
+  const badgeLabel = isOpen ? `进行中缺口 · ${base.badgeLabel}` : base.badgeLabel;
+  const detailLabel = isOpen
+    ? '开放态采集/容量缺口仍在持续（尚未恢复），区间内数据缺失，严禁视为空闲或无活动'
+    : base.detailLabel;
+  const firstSeq =
+    typeof payload.first_seq === 'number' && Number.isFinite(payload.first_seq)
+      ? payload.first_seq
+      : null;
+  const lastSeq =
+    typeof payload.last_seq === 'number' && Number.isFinite(payload.last_seq)
+      ? payload.last_seq
+      : null;
   const seqRange =
     firstSeq !== null && lastSeq !== null
       ? `seq ${firstSeq}..${lastSeq}`
@@ -258,21 +359,31 @@ export function parseRawGap(event: EventRow): RawGapBounds {
     toIso: new Date(toMs).toISOString(),
     durationMs,
     isPointFallback: durationMs === 0,
+    isOpen,
     reason,
-    category,
+    category: base.category,
     badgeLabel,
     detailLabel,
     seqRange,
   };
 }
 
-export function computeTimelineDomain(ordered: EventRow[], fallbackIso?: string): TimelineDomain {
+export function computeTimelineDomain(
+  ordered: EventRow[],
+  fallbackIso?: string,
+  openGaps?: GapPayload[],
+): TimelineDomain {
   const fallbackMs = parseFiniteTime(fallbackIso) ?? Date.now();
   let minMs = Infinity;
   let maxMs = -Infinity;
   const stepSet = new Set<number>();
 
-  for (const event of ordered) {
+  const combined = [
+    ...ordered,
+    ...materializeOpenGapEvents(openGaps, fallbackIso, ordered),
+  ];
+
+  for (const event of combined) {
     const obsMs = parseFiniteTime(event.observed_at);
     if (obsMs !== null) {
       if (obsMs < minMs) minMs = obsMs;
@@ -307,10 +418,19 @@ export function computeTimelineDomain(ordered: EventRow[], fallbackIso?: string)
   };
 }
 
-export function buildGapIntervals(ordered: EventRow[], start: number, end: number): GapInterval[] {
+export function buildGapIntervals(
+  ordered: EventRow[],
+  start: number,
+  end: number,
+  openGaps?: GapPayload[],
+  fallbackIso?: string,
+): GapInterval[] {
   const span = Math.max(end - start, 1);
-  return ordered
-    .filter(isGapEvent)
+  const gapEvents = [
+    ...ordered.filter(isGapEvent),
+    ...materializeOpenGapEvents(openGaps, fallbackIso, ordered),
+  ];
+  return gapEvents
     .map(event => {
       const raw = parseRawGap(event);
       const leftPct = clamp(((raw.fromMs - start) / span) * 100, 0, 100);
@@ -325,8 +445,71 @@ export function buildGapIntervals(ordered: EventRow[], start: number, end: numbe
 }
 
 export function findActiveGaps(gaps: GapInterval[], replayAt: number | null): GapInterval[] {
-  if (replayAt === null) return [];
+  if (replayAt === null) return gaps.filter(gap => gap.isOpen);
   return gaps.filter(gap => replayAt >= gap.fromMs && replayAt <= gap.toMs);
+}
+
+function findFutureSubjectMeta(
+  selected: string,
+  ordered: EventRow[],
+  snapshot?: Snapshot | null,
+): { futureLabel: string | null; futureObservedAt: string | null } {
+  const directEvent = ordered.find(e => e.event_id === selected);
+  if (directEvent) {
+    return { futureLabel: directEvent.type, futureObservedAt: directEvent.observed_at };
+  }
+
+  const snapshotNode = snapshot?.nodes.find(n => n.id === selected);
+  if (snapshotNode) {
+    const backedEvent = snapshotNode.event_id
+      ? ordered.find(e => e.event_id === snapshotNode.event_id)
+      : undefined;
+    if (backedEvent) {
+      return { futureLabel: snapshotNode.label, futureObservedAt: backedEvent.observed_at };
+    }
+    return { futureLabel: snapshotNode.label, futureObservedAt: null };
+  }
+
+  const snapshotEdge = snapshot?.edges.find(e => e.id === selected);
+  if (snapshotEdge) {
+    const backedEvent = snapshotEdge.evidence_ref
+      ? ordered.find(e => e.event_id === snapshotEdge.evidence_ref)
+      : undefined;
+    const link = snapshot?.links?.find(l => l.link_id === snapshotEdge.id);
+    return {
+      futureLabel: snapshotEdge.id,
+      futureObservedAt: backedEvent?.observed_at ?? link?.valid_from ?? null,
+    };
+  }
+
+  if (selected.startsWith('project:')) {
+    const pid = selected.slice('project:'.length);
+    const earliest = ordered.find(e => e.entity_json.project_id === pid);
+    return { futureLabel: `项目 ${pid}`, futureObservedAt: earliest?.observed_at ?? null };
+  }
+  if (selected.startsWith('seat:')) {
+    const sid = selected.slice('seat:'.length);
+    const earliest = ordered.find(e => e.entity_json.agy_seat === sid);
+    return { futureLabel: `seat:${sid}`, futureObservedAt: earliest?.observed_at ?? null };
+  }
+  if (selected.startsWith('item:')) {
+    const parts = selected.split(':');
+    if (parts.length >= 4) {
+      const proj = parts[1] === '_' ? undefined : decodeURIComponent(parts[1]);
+      const type = parts[2];
+      const itemId = parts.slice(3).join(':');
+      const earliest = ordered.find(e => {
+        if (proj !== undefined && e.entity_json.project_id !== proj) return false;
+        if (type === 'task') return e.entity_json.task_id === itemId;
+        if (type === 'item') return e.entity_json.item_id === itemId;
+        if (type === 'session') return e.entity_json.session_id === itemId;
+        return false;
+      });
+      return { futureLabel: `${type}:${itemId}`, futureObservedAt: earliest?.observed_at ?? null };
+    }
+  }
+
+  return { futureLabel: null, futureObservedAt: null };
 }
 
 export function resolveInspectorSubject(params: {
@@ -335,14 +518,17 @@ export function resolveInspectorSubject(params: {
   ordered: EventRow[];
   gapIntervals: GapInterval[];
   replayAt: number | null;
+  snapshot?: Snapshot | null;
+  atIso?: string;
 }): InspectorSubject {
-  const { selected, view, ordered, gapIntervals, replayAt } = params;
+  const { selected, view, ordered, gapIntervals, replayAt, snapshot } = params;
   const node = selected ? view?.nodes.find(n => n.id === selected) : undefined;
   const edge = selected ? view?.edges.find(e => e.id === selected) : undefined;
   const foundInView = selected ? view?.events.find(e => e.event_id === selected) : undefined;
   const foundGapFallback =
     !foundInView && selected
-      ? ordered.find(e => e.event_id === selected && isGapEvent(e))
+      ? (gapIntervals.find(g => g.event.event_id === selected)?.event ??
+        ordered.find(e => e.event_id === selected && isGapEvent(e)))
       : undefined;
   const found = foundInView ?? foundGapFallback;
 
@@ -350,18 +536,23 @@ export function resolveInspectorSubject(params: {
   const linkedEventId = node?.event_id ?? edge?.evidence_ref ?? undefined;
   const linkedEvent = linkedEventId
     ? (view?.events.find(e => e.event_id === linkedEventId) ??
+      gapIntervals.find(g => g.event.event_id === linkedEventId)?.event ??
       ordered.find(e => e.event_id === linkedEventId && isGapEvent(e)))
     : undefined;
 
-  const evidence = found ?? linkedEvent ?? (!node && !edge ? activeGaps[0]?.event : undefined);
+  // Never mask an explicitly selected future node/event with an active gap event.
+  const evidence = found ?? linkedEvent ?? (!selected ? activeGaps[0]?.event : undefined);
   const primaryGap =
     evidence && isGapEvent(evidence)
       ? (gapIntervals.find(g => g.event.event_id === evidence.event_id) ?? null)
       : null;
-  const secondaryActiveGaps = activeGaps.filter(
-    g => g.event.event_id !== evidence?.event_id,
-  );
+  const secondaryActiveGaps = activeGaps.filter(g => g.event.event_id !== evidence?.event_id);
   const hasSubject = Boolean(selected || evidence || activeGaps.length > 0);
+  const notOccurredYet = Boolean(selected && replayAt !== null && !node && !edge && !evidence);
+  const futureMeta =
+    notOccurredYet && selected
+      ? findFutureSubjectMeta(selected, ordered, snapshot)
+      : { futureLabel: null, futureObservedAt: null };
 
   return {
     node,
@@ -372,57 +563,92 @@ export function resolveInspectorSubject(params: {
     primaryGap,
     secondaryActiveGaps,
     hasSubject,
+    notOccurredYet,
+    futureLabel: futureMeta.futureLabel,
+    futureObservedAt: futureMeta.futureObservedAt,
   };
 }
 
-function collectSeedKeys(evidence?: EventRow, node?: GraphNode): {
+function collectSeedKeys(
+  evidence?: EventRow,
+  node?: GraphNode,
+): {
   allKeys: Set<string>;
+  traversalKeys: Set<string>;
   identityRefs: { type: string; id: string }[];
+  evidenceIdentityRefs: { type: string; id: string }[];
   entityTags: string[];
 } {
   const allKeys = new Set<string>();
+  const traversalKeys = new Set<string>();
   const identityRefs: { type: string; id: string }[] = [];
+  const evidenceIdentityRefs: { type: string; id: string }[] = [];
   const entityTags: string[] = [];
-  const addTag = (type: string, id: string, label: string, isIdentity: boolean) => {
+
+  const addTag = (
+    type: string,
+    id: string,
+    label: string,
+    isIdentity: boolean,
+    fromEvidence: boolean,
+  ) => {
     const key = entityKey(type, id);
     if (!allKeys.has(key)) {
       allKeys.add(key);
       entityTags.push(label);
       if (isIdentity) identityRefs.push({ type, id });
     }
+    if (fromEvidence) {
+      traversalKeys.add(key);
+      if (isIdentity && !evidenceIdentityRefs.some(r => r.type === type && r.id === id)) {
+        evidenceIdentityRefs.push({ type, id });
+      }
+    }
   };
 
   const ent = evidence?.entity_json;
   if (ent) {
-    if (ent.project_id) addTag('project', ent.project_id, `project:${ent.project_id}`, false);
-    if (ent.task_id) addTag('task', ent.task_id, `task:${ent.task_id}`, false);
-    if (ent.item_id) addTag('item', ent.item_id, `item:${ent.item_id}`, false);
-    if (ent.dispatch_id) addTag('dispatch', ent.dispatch_id, `dispatch:${ent.dispatch_id}`, false);
-    if (ent.bot_id) addTag('bot', ent.bot_id, `bot:${ent.bot_id}`, true);
-    if (ent.session_id) addTag('session', ent.session_id, `session:${ent.session_id}`, true);
-    if (ent.agy_seat) addTag('seat', ent.agy_seat, `seat:${ent.agy_seat}`, true);
+    if (ent.project_id) addTag('project', ent.project_id, `project:${ent.project_id}`, false, true);
+    if (ent.task_id) addTag('task', ent.task_id, `task:${ent.task_id}`, false, true);
+    if (ent.item_id) addTag('item', ent.item_id, `item:${ent.item_id}`, false, true);
+    if (ent.dispatch_id)
+      addTag('dispatch', ent.dispatch_id, `dispatch:${ent.dispatch_id}`, false, true);
+    if (ent.bot_id) addTag('bot', ent.bot_id, `bot:${ent.bot_id}`, true, true);
+    if (ent.session_id) addTag('session', ent.session_id, `session:${ent.session_id}`, true, true);
+    if (ent.agy_seat) addTag('seat', ent.agy_seat, `seat:${ent.agy_seat}`, true, true);
   }
 
+  const preferEvidenceTraversal = evidenceIdentityRefs.length > 0;
   if (node) {
-    if (node.seat) addTag('seat', node.seat, `seat:${node.seat}`, true);
-    if (node.project_id) addTag('project', node.project_id, `project:${node.project_id}`, false);
+    if (node.seat) {
+      addTag('seat', node.seat, `seat:${node.seat}`, true, !preferEvidenceTraversal);
+    }
+    if (node.project_id) {
+      addTag('project', node.project_id, `project:${node.project_id}`, false, true);
+    }
     if (node.id.startsWith('project:')) {
       const pid = node.id.slice('project:'.length);
-      if (pid) addTag('project', pid, `project:${pid}`, false);
+      if (pid) addTag('project', pid, `project:${pid}`, false, true);
     } else if (node.id.startsWith('seat:')) {
       const sid = node.id.slice('seat:'.length);
-      if (sid) addTag('seat', sid, `seat:${sid}`, true);
+      if (sid) addTag('seat', sid, `seat:${sid}`, true, !preferEvidenceTraversal);
     } else if (node.id.startsWith('item:')) {
       const parts = node.id.split(':');
       if (parts.length >= 4) {
         const type = parts[2];
         const id = parts.slice(3).join(':');
-        if (type && id) addTag(type, id, `${type}:${id}`, type === 'session' || type === 'bot');
+        if (type && id) {
+          addTag(type, id, `${type}:${id}`, type === 'session' || type === 'bot', true);
+        }
       }
     }
   }
 
-  return { allKeys, identityRefs, entityTags };
+  if (traversalKeys.size === 0) {
+    for (const key of allKeys) traversalKeys.add(key);
+  }
+
+  return { allKeys, traversalKeys, identityRefs, evidenceIdentityRefs, entityTags };
 }
 
 function isLinkActiveAt(link: LinkRow, atIso: string): boolean {
@@ -435,9 +661,10 @@ function isRejectedIdentityLink(link: LinkRow): boolean {
 
 function collectMultiHopLinks(
   allLinks: LinkRow[],
-  seedKeys: Set<string>,
+  traversalSeeds: Set<string>,
   evidence?: EventRow,
   edge?: GraphEdge,
+  hasEvidenceIdentityRefs = false,
 ): {
   links: LinkRow[];
   rejectedLinks: LinkRow[];
@@ -446,11 +673,13 @@ function collectMultiHopLinks(
   const rejected = new Map<string, LinkRow>();
 
   const edgeBacking = edge ? allLinks.find(l => l.link_id === edge.id) : undefined;
-  const effectiveSeeds = new Set(seedKeys);
+  const effectiveSeeds = new Set(traversalSeeds);
   if (edgeBacking) {
     chosen.set(edgeBacking.link_id, edgeBacking);
-    effectiveSeeds.add(entityKey(edgeBacking.from_type, edgeBacking.from_id));
-    effectiveSeeds.add(entityKey(edgeBacking.to_type, edgeBacking.to_id));
+    const fromKey = entityKey(edgeBacking.from_type, edgeBacking.from_id);
+    const toKey = entityKey(edgeBacking.to_type, edgeBacking.to_id);
+    if (!hasEvidenceIdentityRefs || !fromKey.startsWith('seat:')) effectiveSeeds.add(fromKey);
+    if (!hasEvidenceIdentityRefs || !toKey.startsWith('seat:')) effectiveSeeds.add(toKey);
   }
 
   if (evidence) {
@@ -475,6 +704,7 @@ function collectMultiHopLinks(
   }
 
   // Multi-hop BFS strictly across binding edges (never traversing shared account/credential nodes).
+  // Treat seat:* as a BFS sink at depth > 0 so inspecting one session/bot event does not pull sibling sessions.
   const bindingAdj = new Map<string, { nextKey: string; link: LinkRow }[]>();
   for (const l of allLinks) {
     if (l.relation !== 'binding' || isRejectedIdentityLink(l)) continue;
@@ -493,11 +723,14 @@ function collectMultiHopLinks(
   while (queue.length > 0 && visited.size < 64) {
     const current = queue.shift()!;
     if (current.depth >= 6) continue;
+    if (current.depth > 0 && current.key.startsWith('seat:')) continue;
     for (const step of bindingAdj.get(current.key) ?? []) {
       chosen.set(step.link.link_id, step.link);
       if (!visited.has(step.nextKey)) {
         visited.add(step.nextKey);
-        queue.push({ key: step.nextKey, depth: current.depth + 1 });
+        if (!step.nextKey.startsWith('seat:')) {
+          queue.push({ key: step.nextKey, depth: current.depth + 1 });
+        }
       }
     }
   }
@@ -547,6 +780,56 @@ function findReachableSeats(
   return [...seats];
 }
 
+export function resolveEventSeatLabels(
+  ordered: EventRow[],
+  links: LinkRow[],
+  atIso: string,
+  isReplay: boolean,
+): Map<string, string> {
+  const labels = new Map<string, string>();
+  const cache = new Map<string, { seat: SeatId | null; reason: string }>();
+
+  for (const event of ordered) {
+    if (isGapEvent(event)) {
+      labels.set(event.event_id, isOpenGapEvent(event) ? '进行中缺口' : '全局缺口');
+      continue;
+    }
+    const ent = event.entity_json;
+    if (event.confidence === 'exact') {
+      const refs: { type: string; id: string }[] = [];
+      if (ent.bot_id) refs.push({ type: 'bot', id: ent.bot_id });
+      if (ent.session_id) refs.push({ type: 'session', id: ent.session_id });
+      if (ent.agy_seat) refs.push({ type: 'seat', id: ent.agy_seat });
+
+      if (refs.length > 0) {
+        const effectiveAt = isReplay ? atIso : atIso >= event.observed_at ? atIso : event.observed_at;
+        const cacheKey = `${effectiveAt}|${ent.bot_id ?? ''}|${ent.session_id ?? ''}|${ent.agy_seat ?? ''}`;
+        let resolved = cache.get(cacheKey);
+        if (!resolved) {
+          const out = resolveSeat(refs, links, effectiveAt);
+          resolved = { seat: out.seat, reason: out.reason };
+          cache.set(cacheKey, resolved);
+        }
+        if (resolved.seat) {
+          labels.set(
+            event.event_id,
+            ent.agy_seat === resolved.seat ? resolved.seat : `${resolved.seat} · 绑定`,
+          );
+          continue;
+        }
+        if (resolved.reason === '绑定冲突') {
+          labels.set(event.event_id, '绑定冲突');
+          continue;
+        }
+      }
+    }
+
+    labels.set(event.event_id, ent.agy_seat ?? '未关联');
+  }
+
+  return labels;
+}
+
 export function buildEvidenceChain(params: {
   selected: string | null;
   evidence?: EventRow;
@@ -557,15 +840,77 @@ export function buildEvidenceChain(params: {
   snapshot: Snapshot | null;
   atIso: string;
   isReplay: boolean;
+  notOccurredYet?: boolean;
+  futureLabel?: string | null;
+  futureObservedAt?: string | null;
 }): EvidenceChainModel {
-  const { selected, evidence, node, edge, primaryGap, view, snapshot, atIso, isReplay } = params;
+  const {
+    selected,
+    evidence,
+    node,
+    edge,
+    primaryGap,
+    view,
+    snapshot,
+    atIso,
+    isReplay,
+    notOccurredYet = false,
+    futureLabel = null,
+    futureObservedAt = null,
+  } = params;
+
+  if (notOccurredYet) {
+    return {
+      sourceStage: {
+        hasSource: false,
+        summary: futureObservedAt
+          ? `所选对象在当前回放时刻尚未产生记录（首次观测于 ${futureObservedAt}）`
+          : '所选对象在当前回放时刻尚未产生记录',
+        instanceLabel: '实例: 尚未产生',
+        eventMeta: futureLabel ? `对象: ${futureLabel}` : `选择项: ${selected ?? '未知'}`,
+        evidenceTypeLabel: '当前回放时刻尚无生效事件',
+        versionLabel: '版本指纹: —',
+        healthLabel: '历史回放时刻来源健康不可重建',
+        timeNote: `当前回放时刻: ${atIso}`,
+      },
+      bindingStage: {
+        entityTags: [],
+        seatPath: '所选对象在当前回放时刻尚未生效（待后续观测记录产生）',
+        relatedLinks: [],
+        summaryText: '当前回放时刻无生效绑定边',
+      },
+      confidenceStage: {
+        effective: 'unknown',
+        badgeLabel: '未知（回放时刻尚未发生）',
+        basisText: '回放游标早于所选节点或事件的首次观测时间，当前时刻尚无生效证据。',
+        isUncertain: true,
+      },
+      conflictStage: {
+        severity: 'unlinked',
+        headline: '所选对象在当前回放时刻尚未产生记录',
+        reasons: [
+          futureObservedAt
+            ? `首次记录产生于 ${futureObservedAt}，晚于当前回放时刻 ${atIso}。`
+            : `截至回放时刻 ${atIso} 尚未观测到该对象记录。`,
+          '向后拖动回放时间轴或点击 LIVE 可查看其生效后的完整关联证据链。',
+        ],
+        conflictingSeats: [],
+        rejectedCredentialNote: null,
+      },
+    };
+  }
+
   const allLinks = snapshot?.links ?? view?.links ?? [];
-  const { allKeys, identityRefs, entityTags } = collectSeedKeys(evidence, node);
+  const { traversalKeys, identityRefs, evidenceIdentityRefs, entityTags } = collectSeedKeys(
+    evidence,
+    node,
+  );
   const { links: collectedLinks, rejectedLinks } = collectMultiHopLinks(
     allLinks,
-    allKeys,
+    traversalKeys,
     evidence,
     edge,
+    evidenceIdentityRefs.length > 0,
   );
 
   const relatedLinks: RelatedLink[] = collectedLinks.map(link => ({
@@ -594,7 +939,9 @@ export function buildEvidenceChain(params: {
     ? {
         hasSource: true,
         summary: primaryGap
-          ? `缺口记录来自实例 ${evidence.source_instance}`
+          ? primaryGap.isOpen
+            ? `进行中开放缺口来自实例 ${evidence.source_instance}`
+            : `缺口记录来自实例 ${evidence.source_instance}`
           : `观测记录来自实例 ${evidence.source_instance}`,
         instanceLabel: `实例: ${evidence.source_instance}`,
         eventMeta: `事件 #${evidence.event_id} · seq ${evidence.seq ?? '未分配'}`,
@@ -616,18 +963,21 @@ export function buildEvidenceChain(params: {
         timeNote: edge ? `关联边 ID: ${edge.id}` : '无时间戳记录',
       };
 
-  // Stage 2: Binding resolution (multi-hop).
+  // Stage 2: Binding resolution (multi-hop; prefer event's own identity refs over node.seat).
+  const resolutionRefs = evidenceIdentityRefs.length > 0 ? evidenceIdentityRefs : identityRefs;
   const resolution =
     evidence && !primaryGap
       ? evidence.confidence === 'exact'
-        ? resolveSeat(identityRefs, allLinks, atIso)
+        ? resolveSeat(resolutionRefs, allLinks, atIso)
         : { seat: null, confidence: 'unknown' as const, reason: '事件并非精确证据', evidence: [] }
       : node?.seat
         ? resolveSeat([{ type: 'seat', id: node.seat }], allLinks, atIso)
         : null;
 
   const seatPath = primaryGap
-    ? '全局时间窗口覆盖记录（不绑定单一席位）'
+    ? primaryGap.isOpen
+      ? '全局进行中开放缺口（不绑定单一席位）'
+      : '全局时间窗口覆盖记录（不绑定单一席位）'
     : resolution?.seat
       ? resolution.evidence.length > 0
         ? `多跳绑定 → seat:${resolution.seat}（经由 ${resolution.evidence.map(id => `#${id}`).join(' → ')}）`
@@ -657,7 +1007,9 @@ export function buildEvidenceChain(params: {
           ? '推断（非确定因果）'
           : '未知（未证实/缺口）',
     basisText: primaryGap
-      ? '该记录代表采集或保留覆盖缺口，区间内事实不可验证，置信度保持未知。'
+      ? primaryGap.isOpen
+        ? '该记录代表尚未恢复的开放态采集/容量缺口，区间内事实不可验证，置信度保持未知。'
+        : '该记录代表采集或保留覆盖缺口，区间内事实不可验证，置信度保持未知。'
       : effective === 'exact'
         ? edge?.kind === 'inferred'
           ? '底层事件为精确观测，但当前所选拓扑边为推断关系，需单独核验。'
@@ -686,8 +1038,8 @@ export function buildEvidenceChain(params: {
   }
   const unlinkedReasons = [...unlinkedMap.values()];
   const conflictingSeats =
-    !primaryGap && identityRefs.length > 0 && resolution?.reason === '绑定冲突'
-      ? findReachableSeats(identityRefs, allLinks, atIso)
+    !primaryGap && resolutionRefs.length > 0 && resolution?.reason === '绑定冲突'
+      ? findReachableSeats(resolutionRefs, allLinks, atIso)
       : [];
   const rejectedCredentialNote =
     rejectedLinks.length > 0
@@ -698,9 +1050,11 @@ export function buildEvidenceChain(params: {
   if (primaryGap) {
     conflictStage = {
       severity: 'gap',
-      headline: `${primaryGap.badgeLabel} · 数据缺失`,
+      headline: primaryGap.isOpen
+        ? `${primaryGap.badgeLabel} · 尚未恢复`
+        : `${primaryGap.badgeLabel} · 数据缺失`,
       reasons: [
-        `区间: ${primaryGap.fromIso} → ${primaryGap.toIso} (${formatDuration(primaryGap.durationMs)})`,
+        `区间: ${primaryGap.fromIso} → ${primaryGap.isOpen ? `${primaryGap.toIso}（持续中）` : primaryGap.toIso} (${formatDuration(primaryGap.durationMs)})`,
         ...(primaryGap.seqRange ? [`裁剪序号范围: ${primaryGap.seqRange}`] : []),
         primaryGap.detailLabel,
       ],

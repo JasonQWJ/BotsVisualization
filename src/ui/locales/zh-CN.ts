@@ -1,1 +1,18 @@
-export const zh={ title:'席位协同观察台', source:'数据来源', inspector:'检查器', timeline:'时间轴', needs:'需要你', unknown:'未知', gap:'采集缺口', manual:'请在 Orca 中手动打开已批准的 .seatview 锚点文件；当前未申请 workspace:write。', mock:'演示数据 · 非真实状态', empty:'选择节点或事件查看证据', refresh:'刷新' } as const;
+export const zh = {
+  title: '席位协同观察台',
+  source: '数据来源',
+  inspector: '检查器',
+  timeline: '时间轴',
+  needs: '需要你',
+  unknown: '未知',
+  gap: '采集缺口',
+  openGap: '进行中缺口',
+  manual: '请在 Orca 中手动打开已批准的 .seatview 锚点文件；当前未申请 workspace:write。',
+  mock: '演示数据 · 非真实状态',
+  empty: '选择节点或事件查看证据',
+  refresh: '刷新',
+  loadMore: '加载更多事件',
+  loadingMore: '加载中…',
+  quotaMissing: '未提供',
+  telemetry: 'AGY 遥测摘要',
+} as const;

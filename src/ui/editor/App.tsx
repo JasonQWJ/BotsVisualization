@@ -8,10 +8,19 @@ import {
   type Edge,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
-import type { JsonValue } from '../../protocol';
+import { SEATS, type JsonValue, type SeatId } from '../../protocol';
 import { project } from '../../worker/domain/projection';
 import { useCockpit, connect } from '../store/cockpit-store';
 import { zh } from '../locales/zh-CN';
+import {
+  buildSeatTelemetryMap,
+  extractEventTelemetry,
+  formatCompactTokens,
+  formatMs,
+  formatQuotaFraction,
+  formatRatePct,
+  formatTps,
+} from '../telemetry';
 import {
   buildEvidenceChain,
   buildGapIntervals,
@@ -20,8 +29,11 @@ import {
   formatPayloadItems,
   formatPayloadValue,
   isGapEvent,
+  resolveEventSeatLabels,
   resolveInspectorSubject,
 } from './evidence-model';
+
+const EVENT_WINDOW_LIMIT = 400;
 
 const eventLabels: Record<string, string> = {
   dispatch: '派发',
@@ -54,8 +66,28 @@ const edgeKindLabels: Record<string, string> = {
   inferred: '推断关系',
 };
 
+function isSeatId(value: string): value is SeatId {
+  return (SEATS as readonly string[]).includes(value);
+}
+
 export function App() {
-  const { snapshot, selected, setSelected, error, refresh } = useCockpit();
+  const {
+    snapshot,
+    selected,
+    setSelected,
+    error,
+    loadingMore,
+    hasMoreEvents,
+    paginationSupported,
+    paginationNotice,
+    resetNotice,
+    knownProjects,
+    serverProjectId,
+    refresh,
+    loadMoreEvents,
+    setServerProjectScope,
+    dismissResetNotice,
+  } = useCockpit();
   const [query, setQuery] = useState('');
   const [projectId, setProjectId] = useState('');
   const [state, setState] = useState('');
@@ -66,28 +98,48 @@ export function App() {
   const [replayAt, setReplayAt] = useState<number | null>(null);
   const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState(1);
+  const [eventWindowExpanded, setEventWindowExpanded] = useState(false);
 
   useEffect(() => connect('editor'), []);
 
   const ordered = useMemo(
     () =>
       [...(snapshot?.events ?? [])].sort(
-        (a, b) => a.observed_at.localeCompare(b.observed_at) || (a.seq ?? 0) - (b.seq ?? 0),
+        (a, b) =>
+          a.observed_at.localeCompare(b.observed_at) ||
+          (a.seq ?? 0) - (b.seq ?? 0) ||
+          a.event_id.localeCompare(b.event_id),
       ),
     [snapshot],
   );
 
+  const seqBounds = useMemo(() => {
+    let minSeq: number | null = null;
+    let maxSeq: number | null = null;
+    for (const event of ordered) {
+      if (typeof event.seq === 'number' && Number.isSafeInteger(event.seq) && event.seq > 0) {
+        if (minSeq === null || event.seq < minSeq) minSeq = event.seq;
+        if (maxSeq === null || event.seq > maxSeq) maxSeq = event.seq;
+      }
+    }
+    return { minSeq, maxSeq };
+  }, [ordered]);
+
   const domain = useMemo(
-    () => computeTimelineDomain(ordered, snapshot?.generated_at),
-    [ordered, snapshot?.generated_at],
+    () => computeTimelineDomain(ordered, snapshot?.generated_at, snapshot?.open_gaps),
+    [ordered, snapshot?.generated_at, snapshot?.open_gaps],
   );
   const { start, end, stepTimes } = domain;
   const sliderMax = Math.max(end, start + 1);
   const sliderSpan = Math.max(sliderMax - start, 1);
 
   const gapIntervals = useMemo(
-    () => buildGapIntervals(ordered, start, sliderMax),
-    [ordered, start, sliderMax],
+    () => buildGapIntervals(ordered, start, sliderMax, snapshot?.open_gaps, snapshot?.generated_at),
+    [ordered, start, sliderMax, snapshot?.open_gaps, snapshot?.generated_at],
+  );
+  const openGapCount = useMemo(
+    () => gapIntervals.filter(g => g.isOpen).length,
+    [gapIntervals],
   );
 
   useEffect(() => {
@@ -128,16 +180,53 @@ export function App() {
     return { ...result, mode: snapshot.mode };
   }, [snapshot, replayAt, atIso]);
 
+  const seatTelemetryMap = useMemo(
+    () =>
+      view
+        ? buildSeatTelemetryMap({
+            events: view.events,
+            links: snapshot?.links ?? view.links ?? [],
+            seats: view.seats,
+            fallbackSeats: snapshot?.seats,
+            atIso,
+            isReplay: replayAt !== null,
+          })
+        : new Map(),
+    [view, snapshot?.links, snapshot?.seats, atIso, replayAt],
+  );
+
+  const seatProjectsMap = useMemo(() => {
+    const map = new Map<SeatId, string[]>();
+    for (const n of view?.nodes ?? []) {
+      if (n.seat && n.project_ids?.length) {
+        map.set(n.seat, [...new Set(n.project_ids)].sort());
+      }
+    }
+    return map;
+  }, [view?.nodes]);
+
+  const eventSeatLabels = useMemo(
+    () =>
+      resolveEventSeatLabels(
+        ordered,
+        snapshot?.links ?? view?.links ?? [],
+        atIso,
+        replayAt !== null,
+      ),
+    [ordered, snapshot?.links, view?.links, atIso, replayAt],
+  );
+
   const projects = useMemo(
     () =>
       [
-        ...new Set(
-          (snapshot?.events ?? [])
+        ...new Set([
+          ...knownProjects,
+          ...(snapshot?.events ?? [])
             .map(e => e.entity_json.project_id)
             .filter((x): x is string => !!x),
-        ),
+        ]),
       ].sort(),
-    [snapshot],
+    [knownProjects, snapshot],
   );
 
   const visible = useMemo(() => {
@@ -210,13 +299,44 @@ export function App() {
         ordered,
         gapIntervals,
         replayAt,
+        snapshot,
+        atIso,
       }),
-    [selected, view, ordered, gapIntervals, replayAt],
+    [selected, view, ordered, gapIntervals, replayAt, snapshot, atIso],
   );
 
-  const { node, edge, found, evidence, activeGaps, primaryGap, secondaryActiveGaps, hasSubject } =
-    subject;
+  const {
+    node,
+    edge,
+    found,
+    evidence,
+    activeGaps,
+    primaryGap,
+    secondaryActiveGaps,
+    hasSubject,
+    notOccurredYet,
+    futureLabel,
+    futureObservedAt,
+  } = subject;
   const selectedSeat = node?.seat ? view?.seats.find(s => s.id === node.seat) : undefined;
+  const activeGapIsOpen = activeGaps.some(g => g.isOpen);
+
+  const resolvedEvidenceSeatId = useMemo<SeatId | null>(() => {
+    if (selectedSeat) return selectedSeat.id;
+    if (!evidence || primaryGap) return null;
+    const label = eventSeatLabels.get(evidence.event_id);
+    if (!label) return null;
+    const normalized = label.replace(/ · 绑定$/, '');
+    return isSeatId(normalized) ? normalized : null;
+  }, [selectedSeat, evidence, primaryGap, eventSeatLabels]);
+
+  const selectedEventTelemetry = useMemo(
+    () => (evidence && !primaryGap ? extractEventTelemetry(evidence) : null),
+    [evidence, primaryGap],
+  );
+  const selectedSeatTelemetry = resolvedEvidenceSeatId
+    ? (seatTelemetryMap.get(resolvedEvidenceSeatId) ?? null)
+    : null;
 
   const chain = useMemo(
     () =>
@@ -231,9 +351,26 @@ export function App() {
             snapshot,
             atIso,
             isReplay: replayAt !== null,
+            notOccurredYet,
+            futureLabel,
+            futureObservedAt,
           })
         : null,
-    [hasSubject, selected, evidence, node, edge, primaryGap, view, snapshot, atIso, replayAt],
+    [
+      hasSubject,
+      selected,
+      evidence,
+      node,
+      edge,
+      primaryGap,
+      view,
+      snapshot,
+      atIso,
+      replayAt,
+      notOccurredYet,
+      futureLabel,
+      futureObservedAt,
+    ],
   );
 
   const entityItems = useMemo(
@@ -248,6 +385,24 @@ export function App() {
     [evidence],
   );
 
+  const filteredOrderedEvents = useMemo(
+    () =>
+      projectId
+        ? ordered.filter(e => e.entity_json.project_id === projectId || isGapEvent(e))
+        : ordered,
+    [ordered, projectId],
+  );
+
+  const displayedEvents = useMemo(() => {
+    if (eventWindowExpanded || filteredOrderedEvents.length <= EVENT_WINDOW_LIMIT) {
+      return filteredOrderedEvents;
+    }
+    const tailStart = filteredOrderedEvents.length - EVENT_WINDOW_LIMIT;
+    return filteredOrderedEvents.filter(
+      (e, idx) => idx >= tailStart || isGapEvent(e) || e.event_id === selected,
+    );
+  }, [filteredOrderedEvents, eventWindowExpanded, selected]);
+
   const playheadMs = replayAt ?? end;
   const playheadPct = Math.min(100, Math.max(0, ((playheadMs - start) / sliderSpan) * 100));
 
@@ -261,13 +416,20 @@ export function App() {
     setPlaying(false);
   };
 
-  const bindingSummary = chain?.bindingStage.relatedLinks.length
-    ? chain.bindingStage.relatedLinks
-        .map(item => `${item.link.from_type}:${item.link.from_id} → ${item.link.to_type}:${item.link.to_id}`)
-        .join('；')
-    : primaryGap
-      ? '缺口覆盖记录（不绑定单一席位）'
-      : '无已记录绑定';
+  const bindingSummary = notOccurredYet
+    ? '回放时刻尚未产生记录'
+    : chain?.bindingStage.relatedLinks.length
+      ? chain.bindingStage.relatedLinks
+          .map(
+            item =>
+              `${item.link.from_type}:${item.link.from_id} → ${item.link.to_type}:${item.link.to_id}`,
+          )
+          .join('；')
+      : primaryGap
+        ? primaryGap.isOpen
+          ? '进行中开放缺口（不绑定单一席位）'
+          : '缺口覆盖记录（不绑定单一席位）'
+        : '无已记录绑定';
 
   const freshnessText =
     replayAt !== null
@@ -281,8 +443,42 @@ export function App() {
     (edge ? edgeKindLabels[edge.kind] : undefined) ??
     (found ? (eventLabels[found.type] ?? '其他事件') : undefined) ??
     (primaryGap ? primaryGap.badgeLabel : undefined) ??
+    futureLabel ??
     selected ??
     '采集缺口';
+
+  const showSizeHelper = Boolean(error && /512\s*KiB|snapshot_too_large/i.test(error));
+
+  const telemetryDisplay = selectedEventTelemetry
+    ? {
+        heading: '当前事件遥测',
+        model: selectedEventTelemetry.model ?? selectedSeatTelemetry?.model ?? null,
+        inputTokens: selectedEventTelemetry.inputTokens,
+        outputTokens: selectedEventTelemetry.outputTokens,
+        cacheReadTokens: selectedEventTelemetry.cacheReadTokens,
+        cacheHitRate: selectedEventTelemetry.cacheHitRate,
+        ttftMs: selectedEventTelemetry.ttftMs,
+        durationMs: selectedEventTelemetry.durationMs,
+        tokensPerSec: selectedEventTelemetry.tokensPerSec,
+        quotaFraction:
+          selectedEventTelemetry.quotaFraction ?? selectedSeatTelemetry?.quotaFraction ?? null,
+        sampleCount: selectedSeatTelemetry?.sampleCount ?? null,
+      }
+    : selectedSeatTelemetry
+      ? {
+          heading: `席位遥测汇总 (${selectedSeatTelemetry.seatId})`,
+          model: selectedSeatTelemetry.model,
+          inputTokens: selectedSeatTelemetry.inputTokens,
+          outputTokens: selectedSeatTelemetry.outputTokens,
+          cacheReadTokens: selectedSeatTelemetry.cacheReadTokens,
+          cacheHitRate: selectedSeatTelemetry.cacheHitRate,
+          ttftMs: selectedSeatTelemetry.ttftMs,
+          durationMs: selectedSeatTelemetry.durationMs,
+          tokensPerSec: selectedSeatTelemetry.tokensPerSec,
+          quotaFraction: selectedSeatTelemetry.quotaFraction,
+          sampleCount: selectedSeatTelemetry.sampleCount,
+        }
+      : null;
 
   return (
     <main className="app">
@@ -291,7 +487,7 @@ export function App() {
           <b>{zh.title}</b>
           <span className="sub"> / 六席位态势</span>
         </div>
-        <div>
+        <div className="header-actions">
           {snapshot?.mode === 'mock' && <span className="mock">{zh.mock}</span>}{' '}
           <button type="button" onClick={() => void refresh()}>
             {zh.refresh}
@@ -299,38 +495,93 @@ export function App() {
         </div>
       </header>
       {error && (
-        <div role="alert" className="warning">
-          {error}
+        <div role="alert" className="warning alert-bar">
+          <span>{error}</span>
+          {showSizeHelper && knownProjects.length > 0 && (
+            <div className="scope-actions">
+              <span>缩小服务端项目范围：</span>
+              {knownProjects.map(pid => (
+                <button
+                  type="button"
+                  key={pid}
+                  className="page-btn"
+                  onClick={() => void setServerProjectScope(pid)}
+                >
+                  仅加载项目 {pid}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+      {resetNotice && (
+        <div role="status" className="reset-notice-banner">
+          <span>{resetNotice}</span>
+          <button type="button" className="banner-dismiss" onClick={dismissResetNotice}>
+            知道了
+          </button>
         </div>
       )}
       <div className="layout">
         <aside className="rail">
           <h2>团队席位</h2>
-          {view?.seats.map(s => (
-            <button
-              type="button"
-              className="seat"
-              key={s.id}
-              onClick={() => setSelected(view.nodes.find(n => n.seat === s.id)?.id ?? null)}
-            >
-              <span className="seat-top">
-                <strong>{s.id}</strong>
-                <small>{labels[s.state]}</small>
-              </span>
-              <span>
-                {s.role} · {s.sessions ?? '未知'} 会话
-              </span>
-              <span>
-                {s.needs_you !== null && s.needs_you > 0 && <em>需要你 {s.needs_you}</em>}{' '}
-                {s.qa_applicable && <i>QA {s.qa_round ?? '?'}/2</i>}
-              </span>
-              <span className="usage">
-                <span className="ring" />{' '}
-                {s.usage_tokens === null ? '用量未知' : `${s.usage_tokens.toLocaleString()} tokens`} ·
-                额度{s.quota_fraction === null ? '未知' : `${Math.round(s.quota_fraction * 100)}%`}
-              </span>
-            </button>
-          ))}
+          {view?.seats.map(s => {
+            const t = seatTelemetryMap.get(s.id);
+            const seatProjects = seatProjectsMap.get(s.id) ?? [];
+            const hasTelemetryLine = Boolean(
+              t &&
+                (t.model ||
+                  t.inputTokens !== null ||
+                  t.outputTokens !== null ||
+                  t.cacheHitRate !== null ||
+                  t.ttftMs !== null ||
+                  t.tokensPerSec !== null),
+            );
+            return (
+              <button
+                type="button"
+                className="seat"
+                key={s.id}
+                onClick={() => setSelected(view.nodes.find(n => n.seat === s.id)?.id ?? null)}
+              >
+                <span className="seat-top">
+                  <strong>{s.id}</strong>
+                  <small>{labels[s.state]}</small>
+                </span>
+                <span>
+                  {s.role} · {s.sessions ?? '未知'} 会话
+                </span>
+                <span>
+                  {s.needs_you !== null && s.needs_you > 0 && <em>需要你 {s.needs_you}</em>}{' '}
+                  {s.qa_applicable && <i>QA {s.qa_round ?? '?'}/2</i>}
+                </span>
+                <span className="usage">
+                  <span className="ring" />{' '}
+                  {t?.totalTokens !== null && t?.totalTokens !== undefined
+                    ? `${t.totalTokens.toLocaleString()} tokens`
+                    : '用量 —'}{' '}
+                  · 额度 {formatQuotaFraction(t?.quotaFraction ?? s.quota_fraction, 'short')}
+                </span>
+                {hasTelemetryLine && t && (
+                  <span className="seat-telemetry">
+                    {t.model && <span className="telemetry-model">{t.model}</span>}
+                    {(t.inputTokens !== null || t.outputTokens !== null) && (
+                      <span>
+                        in {formatCompactTokens(t.inputTokens)} / out{' '}
+                        {formatCompactTokens(t.outputTokens)}
+                      </span>
+                    )}
+                    {t.cacheHitRate !== null && <span>缓存 {formatRatePct(t.cacheHitRate)}</span>}
+                    {t.ttftMs !== null && <span>TTFT {formatMs(t.ttftMs)}</span>}
+                    {t.tokensPerSec !== null && <span>{formatTps(t.tokensPerSec)}</span>}
+                  </span>
+                )}
+                {seatProjects.length > 1 && (
+                  <span className="seat-projects">跨项目: {seatProjects.join(', ')}</span>
+                )}
+              </button>
+            );
+          })}
         </aside>
         <section className="graph">
           <div className="section-head">
@@ -385,6 +636,18 @@ export function App() {
             <button type="button" onClick={() => setFocusUnlinked(!focusUnlinked)}>
               未关联 {view?.unlinked?.length ?? 0}
             </button>
+            {serverProjectId && (
+              <span className="scope-chip">
+                服务端范围: {serverProjectId}
+                <button
+                  type="button"
+                  className="link-jump"
+                  onClick={() => void setServerProjectScope('')}
+                >
+                  恢复全局
+                </button>
+              </span>
+            )}
           </div>
           <div className="filters">
             {projects.map(p => (
@@ -435,7 +698,11 @@ export function App() {
           <h2>{zh.inspector}</h2>
           {activeGaps.length > 0 && secondaryActiveGaps.length > 0 && (
             <div className="active-gap-banner" role="status">
-              <b>当前时刻处于采集缺口，状态可能不完整</b>
+              <b>
+                {secondaryActiveGaps.some(g => g.isOpen)
+                  ? '当前时刻处于进行中开放缺口，数据持续缺失'
+                  : '当前时刻处于采集缺口，状态可能不完整'}
+              </b>
               {secondaryActiveGaps.map(g => (
                 <div className="active-gap-item" key={g.event.event_id}>
                   <span>
@@ -458,12 +725,24 @@ export function App() {
           ) : (
             <>
               <h3>{subjectTitle}</h3>
+              {notOccurredYet && (
+                <div className="future-callout" role="status">
+                  <b>所选对象在当前回放时刻尚未产生记录</b>
+                  <p>
+                    {futureObservedAt
+                      ? `首次记录观测于 ${futureObservedAt}，晚于当前回放时刻 ${atIso}。`
+                      : `截至回放时刻 ${atIso} 尚未观测到该对象记录。`}
+                  </p>
+                </div>
+              )}
               {primaryGap && (
                 <div className="gap-callout" role="status">
                   <b>
-                    {activeGaps.some(g => g.event.event_id === primaryGap.event.event_id)
-                      ? '当前时刻处于采集缺口，状态可能不完整'
-                      : '数据缺失 / 采集或保留缺口'}
+                    {primaryGap.isOpen
+                      ? '进行中开放缺口 · 数据持续缺失（非空闲）'
+                      : activeGaps.some(g => g.event.event_id === primaryGap.event.event_id)
+                        ? '当前时刻处于采集缺口，状态可能不完整'
+                        : '数据缺失 / 采集或保留缺口'}
                   </b>
                   <p>{primaryGap.detailLabel}</p>
                 </div>
@@ -471,16 +750,20 @@ export function App() {
               <dl className="inspector-dl">
                 <dt>状态</dt>
                 <dd>
-                  {selectedSeat
-                    ? labels[selectedSeat.state]
-                    : primaryGap
-                      ? '数据缺失（非空闲）'
-                      : formatPayloadValue(evidence?.payload_redacted.state)}
+                  {notOccurredYet
+                    ? '尚未产生记录（晚于当前回放时刻）'
+                    : selectedSeat
+                      ? labels[selectedSeat.state]
+                      : primaryGap
+                        ? primaryGap.isOpen
+                          ? '开放态数据缺失（非空闲）'
+                          : '数据缺失（非空闲）'
+                        : formatPayloadValue(evidence?.payload_redacted.state)}
                 </dd>
                 <dt>置信度</dt>
-                <dd>{evidence?.confidence ?? edge?.confidence ?? 'unknown'}</dd>
+                <dd>{notOccurredYet ? 'unknown' : (evidence?.confidence ?? edge?.confidence ?? 'unknown')}</dd>
                 <dt>证据类型</dt>
-                <dd>{evidence?.evidence_type ?? '未知'}</dd>
+                <dd>{evidence?.evidence_type ?? '—'}</dd>
                 <dt>事件序号</dt>
                 <dd>
                   {evidence
@@ -488,32 +771,48 @@ export function App() {
                     : '无直接事件'}
                 </dd>
                 <dt>来源</dt>
-                <dd>{evidence?.source ?? '未知'}</dd>
+                <dd>{evidence?.source ?? '—'}</dd>
                 <dt>来源实例</dt>
                 <dd>
                   {evidence
                     ? `${evidence.source_instance} · 版本 ${evidence.source_version ?? '未标记'}`
-                    : '未知'}
+                    : '—'}
                 </dd>
                 <dt>来源时间</dt>
-                <dd>{evidence?.source_time ?? '未知'}</dd>
+                <dd>{evidence?.source_time ?? '—'}</dd>
                 <dt>观测时间</dt>
-                <dd>{evidence?.observed_at ?? '未知'}</dd>
+                <dd>{evidence?.observed_at ?? '—'}</dd>
                 <dt>来源键</dt>
-                <dd>{evidence?.source_key ?? '未知'}</dd>
+                <dd>{evidence?.source_key ?? '—'}</dd>
                 <dt>新鲜度</dt>
                 <dd>{freshnessText}</dd>
                 <dt>QA 轮次</dt>
                 <dd>
-                  {selectedSeat?.qa_applicable ? `${selectedSeat.qa_round ?? '?'}/2` : '不适用/未知'}
+                  {selectedSeat?.qa_applicable ? `${selectedSeat.qa_round ?? '?'}/2` : '不适用/—'}
                 </dd>
                 <dt>用量</dt>
-                <dd>{selectedSeat?.usage_tokens ?? '未知'}</dd>
+                <dd>
+                  {selectedSeat?.usage_tokens !== null && selectedSeat?.usage_tokens !== undefined
+                    ? selectedSeat.usage_tokens.toLocaleString()
+                    : '—'}
+                </dd>
+                {selectedSeat && (
+                  <>
+                    <dt>额度</dt>
+                    <dd>
+                      {formatQuotaFraction(
+                        selectedSeatTelemetry?.quotaFraction ?? selectedSeat.quota_fraction,
+                        'full',
+                      )}
+                    </dd>
+                  </>
+                )}
                 {primaryGap && (
                   <>
                     <dt>缺口区间</dt>
                     <dd>
-                      {primaryGap.fromIso} → {primaryGap.toIso}（
+                      {primaryGap.fromIso} →{' '}
+                      {primaryGap.isOpen ? `${primaryGap.toIso}（持续中）` : primaryGap.toIso}（
                       {formatDuration(primaryGap.durationMs)}）
                     </dd>
                     <dt>缺口原因</dt>
@@ -526,6 +825,50 @@ export function App() {
                 <dt>关联证据</dt>
                 <dd>{bindingSummary}</dd>
               </dl>
+
+              {telemetryDisplay && (
+                <section className="telemetry-panel" aria-label={zh.telemetry}>
+                  <h3>{zh.telemetry}</h3>
+                  <p className="chain-subtitle">
+                    {telemetryDisplay.heading}
+                    {telemetryDisplay.sampleCount !== null && telemetryDisplay.sampleCount > 0
+                      ? ` · ${telemetryDisplay.sampleCount} 条遥测记录`
+                      : ''}
+                  </p>
+                  <dl className="telemetry-grid">
+                    <dt>模型</dt>
+                    <dd>{telemetryDisplay.model ?? '—'}</dd>
+                    <dt>输入 tokens</dt>
+                    <dd>
+                      {telemetryDisplay.inputTokens !== null
+                        ? telemetryDisplay.inputTokens.toLocaleString()
+                        : '—'}
+                    </dd>
+                    <dt>输出 tokens</dt>
+                    <dd>
+                      {telemetryDisplay.outputTokens !== null
+                        ? telemetryDisplay.outputTokens.toLocaleString()
+                        : '—'}
+                    </dd>
+                    <dt>缓存读取</dt>
+                    <dd>
+                      {telemetryDisplay.cacheReadTokens !== null
+                        ? telemetryDisplay.cacheReadTokens.toLocaleString()
+                        : '—'}
+                    </dd>
+                    <dt>缓存命中率</dt>
+                    <dd>{formatRatePct(telemetryDisplay.cacheHitRate)}</dd>
+                    <dt>首字延迟</dt>
+                    <dd>{formatMs(telemetryDisplay.ttftMs)}</dd>
+                    <dt>耗时</dt>
+                    <dd>{formatMs(telemetryDisplay.durationMs)}</dd>
+                    <dt>吞吐速率</dt>
+                    <dd>{formatTps(telemetryDisplay.tokensPerSec)}</dd>
+                    <dt>额度占比</dt>
+                    <dd>{formatQuotaFraction(telemetryDisplay.quotaFraction, 'full')}</dd>
+                  </dl>
+                </section>
+              )}
 
               <section className="evidence-chain" aria-label="关联证据链">
                 <h3>关联证据链</h3>
@@ -633,7 +976,7 @@ export function App() {
                   ))}
                 </dl>
               ) : (
-                <p className="hint">{evidence ? '无实体标识' : '未知'}</p>
+                <p className="hint">{evidence ? '无实体标识' : '—'}</p>
               )}
 
               <h3>已验证 handoff 字段</h3>
@@ -647,7 +990,7 @@ export function App() {
                   ))}
                 </dl>
               ) : (
-                <p className="hint">{evidence ? '无载荷字段' : '未知'}</p>
+                <p className="hint">{evidence ? '无载荷字段' : '—'}</p>
               )}
 
               {edge?.kind === 'inferred' && (
@@ -671,6 +1014,46 @@ export function App() {
         <div className="section-head">
           <h2>事件与覆盖</h2>
           <span>按观测时间回放；截断窗口与缺口内不保证完整</span>
+        </div>
+        <div className="pagination-bar" aria-label="分页与事件窗口">
+          <span className="page-status">
+            已加载 {ordered.length} 条事件
+            {seqBounds.minSeq !== null && seqBounds.maxSeq !== null
+              ? ` · seq ${seqBounds.minSeq}..${seqBounds.maxSeq}`
+              : ''}
+            {projectId ? ` · 项目筛选显示 ${filteredOrderedEvents.length} 条` : ''}
+            {openGapCount > 0 ? ` · 进行中缺口 ${openGapCount} 处` : ''}
+          </span>
+          <div className="page-actions">
+            {filteredOrderedEvents.length > EVENT_WINDOW_LIMIT && (
+              <button
+                type="button"
+                className="page-btn"
+                onClick={() => setEventWindowExpanded(v => !v)}
+              >
+                {eventWindowExpanded
+                  ? `收起为最新 ${EVENT_WINDOW_LIMIT} 条`
+                  : `展开全部 ${filteredOrderedEvents.length} 条`}
+              </button>
+            )}
+            <button
+              type="button"
+              className="page-btn"
+              data-testid="events-load-more"
+              disabled={loadingMore || !paginationSupported}
+              aria-disabled={loadingMore || !paginationSupported ? 'true' : undefined}
+              onClick={() => void loadMoreEvents()}
+            >
+              {loadingMore
+                ? zh.loadingMore
+                : !paginationSupported
+                  ? '仅快照模式'
+                  : hasMoreEvents
+                    ? zh.loadMore
+                    : '检查增量事件'}
+            </button>
+          </div>
+          {paginationNotice && <span className="page-notice">{paginationNotice}</span>}
         </div>
         <div className="replay-controls">
           <div className="replay-buttons">
@@ -739,16 +1122,20 @@ export function App() {
                   const rangeText = g.isPointFallback
                     ? g.fromIso.slice(11, 19)
                     : `${g.fromIso.slice(11, 19)}–${g.toIso.slice(11, 19)} (${formatDuration(g.durationMs)})`;
+                  const bandLabel = g.isOpen
+                    ? `${g.badgeLabel} · ${rangeText}（非空闲）`
+                    : `数据缺失 · ${g.badgeLabel} · ${rangeText}`;
                   return (
                     <button
                       type="button"
                       key={g.event.event_id}
                       data-testid={`gap-band-${g.event.event_id}`}
                       data-gap-category={g.category}
+                      data-gap-open={g.isOpen ? 'true' : 'false'}
                       data-from={g.fromIso}
                       data-to={g.toIso}
                       aria-pressed={selected === g.event.event_id}
-                      className={`gap gap-${g.category}${isActive ? ' gap-active' : ''}`}
+                      className={`gap gap-${g.category}${g.isOpen ? ' gap-open' : ''}${isActive ? ' gap-active' : ''}`}
                       style={{ width: widthExpr, left: leftExpr }}
                       title={`${g.badgeLabel} | 起: ${g.fromIso} → 止: ${g.toIso} (${formatDuration(g.durationMs)}) — 数据缺失，非空闲`}
                       onClick={() => {
@@ -757,9 +1144,7 @@ export function App() {
                         setSelected(g.event.event_id);
                       }}
                     >
-                      <span className="gap-band-text">
-                        数据缺失 · {g.badgeLabel} · {rangeText}
-                      </span>
+                      <span className="gap-band-text">{bandLabel}</span>
                     </button>
                   );
                 })
@@ -776,14 +1161,19 @@ export function App() {
           <div className="replay-readout">
             <span>{replayAt === null ? 'LIVE' : new Date(replayAt).toISOString()}</span>
             {activeGaps.length > 0 && (
-              <span className="gap-now-pill" role="status">
-                当前时刻处于采集缺口，状态可能不完整
+              <span
+                className={`gap-now-pill${activeGapIsOpen ? ' gap-now-open' : ''}`}
+                role="status"
+              >
+                {activeGapIsOpen
+                  ? '进行中开放缺口 · 状态可能不完整（非空闲）'
+                  : '当前时刻处于采集缺口，状态可能不完整'}
               </span>
             )}
           </div>
         </div>
         <div className="event-list">
-          {ordered.map(e => (
+          {displayedEvents.map(e => (
             <button
               type="button"
               key={e.event_id}
@@ -796,7 +1186,7 @@ export function App() {
             >
               <time>{e.source_time?.slice(11, 19) ?? '时间未知'}</time>
               <b>{eventLabels[e.type] ?? '其他事件'}</b>
-              <span>{e.entity_json.agy_seat ?? '未关联'}</span>
+              <span>{eventSeatLabels.get(e.event_id) ?? e.entity_json.agy_seat ?? '未关联'}</span>
             </button>
           ))}
         </div>
