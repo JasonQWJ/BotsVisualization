@@ -12,11 +12,17 @@ export interface SourceHealth { id:string; last_success_at:string|null; poll_ms:
 export interface SeatView { id:SeatId; role:string; state:SeatState; needs_you:number|null; sessions:number|null; qa_round:number|null; qa_applicable:boolean; usage_tokens:number|null; quota_fraction:number|null; }
 export interface GraphNode { id:string; label:string; kind:'seat'|'project'|'task'|'session'; seat?:SeatId; status?:SeatState; event_id?:string; project_id?:string; project_ids?:string[]; x:number; y:number; }
 export interface GraphEdge { id:string; from:string; to:string; kind:'dependency'|'message'|'inferred'; confidence:Confidence; evidence_ref:string|null; }
-export interface Snapshot { version:number; generated_at:string; mode:'live'|'mock'; seats:SeatView[]; nodes:GraphNode[]; edges:GraphEdge[]; events:EventRow[]; sources:SourceHealth[]; links?:LinkRow[]; unlinked?:{event_id:string;reason:string}[]; }
-export interface SnapshotRequest { project_id?:string; }
+export interface GapPayload { from?:string|null; to?:string|null; reason:string; first_seq?:number|null; last_seq?:number|null; }
+export interface Snapshot { version:number; generated_at:string; mode:'live'|'mock'; seats:SeatView[]; nodes:GraphNode[]; edges:GraphEdge[]; events:EventRow[]; sources:SourceHealth[]; links?:LinkRow[]; unlinked?:{event_id:string;reason:string}[]; open_gaps?:GapPayload[]; next_cursor?:string|null; has_more?:boolean; reset_required?:boolean; }
+/** Pagination fields use snake_case (`after_seq`, `next_cursor`, `has_more`, `reset_required`) to match existing protocol fields. */
+export interface SnapshotRequest { project_id?:string; cursor?:string|null; after_seq?:number; limit?:number; }
+/** Request payload for cursor/sequence-based event pagination (`events.page`). */
+export interface EventsPageRequest { project_id?:string; cursor?:string|null; after_seq?:number; limit?:number; }
+/** Response payload for cursor/sequence-based event pagination (`events.page`). */
+export interface EventsPageResponse { events:EventRow[]; next_cursor:string|null; last_seq?:number|null; has_more:boolean; reset_required:boolean; }
 export interface HeartbeatRequest { view:'editor'|'panel'; active_task:boolean; }
 export interface OpenResult { opened:boolean; reason:string; }
-export interface IpcRequests { 'snapshot.get': {input:SnapshotRequest; output:Snapshot}; 'ui.heartbeat':{input:HeartbeatRequest; output:{ok:true}}; 'cockpit.open':{input:Record<string,never>;output:OpenResult}; }
+export interface IpcRequests { 'snapshot.get': {input:SnapshotRequest; output:Snapshot}; 'events.page': {input:EventsPageRequest; output:EventsPageResponse}; 'ui.heartbeat':{input:HeartbeatRequest; output:{ok:true}}; 'cockpit.open':{input:Record<string,never>;output:OpenResult}; }
 export interface IpcPushes { 'snapshot.changed': {version:number}; }
 export const SNAPSHOT_LIMIT_BYTES=512*1024;
 export function stale(lastSuccess:string|null, pollMs:number, now=Date.now()):boolean { if(!lastSuccess || !Number.isFinite(Date.parse(lastSuccess))) return true; return now-Date.parse(lastSuccess)>Math.max(pollMs*3, 15_000); }
