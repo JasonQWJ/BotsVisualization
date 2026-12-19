@@ -37,7 +37,13 @@ export function layout(nodes: GraphNode[], edges: GraphEdge[]): GraphNode[] {
 }
 /** Projection is based on observed_at, not speculative source chronology. */
 export function project(events: EventRow[], links: LinkRow[], sources: SourceHealth[], at: string, version = 0): Snapshot {
-  const filtered = events.filter(e => e.observed_at <= at).sort((a,b) => a.observed_at.localeCompare(b.observed_at) || (a.seq ?? 0) - (b.seq ?? 0));
+  const filtered = events.filter(e => {
+    if (e.observed_at <= at) return true;
+    if (e.type === 'gap' && typeof e.payload_redacted.from === 'string' && Number.isFinite(Date.parse(e.payload_redacted.from))) {
+      return e.payload_redacted.from <= at;
+    }
+    return false;
+  }).sort((a,b) => a.observed_at.localeCompare(b.observed_at) || (a.seq ?? 0) - (b.seq ?? 0));
   const seats: SeatView[] = SEATS.map((id,i) => ({id,role:roles[i],state:'unknown',needs_you:null,sessions:null,qa_round:null,qa_applicable:id==='qa',usage_tokens:null,quota_fraction:null}));
   type Aggregate = {sessions:Map<string,SeatState>; needs:Set<string>; states:Map<string,SeatState>; lastAt:string; source:string};
   const assigned = new Map<string, Aggregate>();

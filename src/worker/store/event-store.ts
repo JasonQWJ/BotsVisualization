@@ -2,12 +2,24 @@ import { DatabaseSync } from 'node:sqlite';
 import { chmodSync, existsSync, mkdirSync, statSync, lstatSync, statfsSync, readFileSync, writeFileSync, renameSync, unlinkSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import type { CheckpointRow, EventRow, LinkRow } from '../../protocol';
+import { SNAPSHOT_LIMIT_BYTES, type CheckpointRow, type EventRow, type LinkRow } from '../../protocol';
 import { bindingsForEvents } from '../domain/links';
 import { redact } from '../security/allowlist-and-redact';
+import {
+  DEFAULT_PAGE_LIMIT,
+  MAX_PAGE_LIMIT,
+  MIN_PAGE_BYTES,
+  decodeEventCursor,
+  encodeEventCursor,
+  type EventPageRequest,
+  type EventPageResult,
+} from './event-pagination';
+
 const MIB = 1024 * 1024;
+const SAFE_PROJECT_RE = /^[\w.:-]{1,160}$/;
 export interface Quota { trim:number; soft:number; stop:number; reserve:number; days:number; }
 const DEFAULT_QUOTA: Quota = {trim:48*MIB, soft:56*MIB, stop:64*MIB, reserve:512*1024, days:7};
+
 export class EventStore {
   readonly db: DatabaseSync;
   private readonly quota: Quota;
@@ -39,6 +51,14 @@ export class EventStore {
 CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT,event_id TEXT NOT NULL UNIQUE,source TEXT NOT NULL,source_instance TEXT NOT NULL,source_key TEXT NOT NULL,type TEXT NOT NULL,source_time TEXT,observed_at TEXT NOT NULL,entity_json TEXT NOT NULL,payload_redacted TEXT NOT NULL,evidence_type TEXT NOT NULL,confidence TEXT NOT NULL,source_version TEXT);
 CREATE TABLE IF NOT EXISTS links_or_bindings(link_id TEXT PRIMARY KEY,from_type TEXT NOT NULL,from_id TEXT NOT NULL,to_type TEXT NOT NULL,to_id TEXT NOT NULL,relation TEXT NOT NULL,evidence_ref TEXT,confidence TEXT NOT NULL,valid_from TEXT NOT NULL,valid_to TEXT);
 CREATE TABLE IF NOT EXISTS checkpoints_and_gaps(source_instance TEXT PRIMARY KEY,generation INTEGER NOT NULL,cursor_json TEXT NOT NULL,last_state_hash TEXT,last_success_at TEXT,last_error_code TEXT,open_gap_since TEXT,gap_reason TEXT);`);
+  }
+  private parseRow(r: Record<string, unknown>): EventRow {
+    return {
+      ...r,
+      seq: Number(r.seq),
+      entity_json: JSON.parse(String(r.entity_json)),
+      payload_redacted: JSON.parse(String(r.payload_redacted)),
+    } as unknown as EventRow;
   }
   bytes(): number { return [this.file,this.file+'-wal',this.file+'-shm'].reduce((sum,p)=>sum+(existsSync(p)?statSync(p).size:0),0); }
   private checkpointWal():void { try { this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {} }
@@ -97,10 +117,172 @@ CREATE TABLE IF NOT EXISTS checkpoints_and_gaps(source_instance TEXT PRIMARY KEY
       this.db.exec('COMMIT'); if(this.pendingGap){try{unlinkSync(this.gapFile);}catch{ /* duplicate-safe marker will replay */ } this.pendingGap=null;} return {inserted,mode:status.mode};
     } catch(e) { this.db.exec('ROLLBACK'); throw e; }
   }
+  seqBounds(): { minSeq: number | null; maxSeq: number | null; prunedThroughSeq: number } {
+    const bounds = this.db
+      .prepare('SELECT MIN(seq) AS min_seq, MAX(seq) AS max_seq FROM events')
+      .get() as { min_seq: number | null; max_seq: number | null };
+    const gapRows = this.db
+      .prepare("SELECT payload_redacted FROM events WHERE type = 'gap' AND source_instance = 'retention'")
+      .all() as { payload_redacted: string }[];
+    let prunedThroughSeq = 0;
+    for (const row of gapRows) {
+      const payload = JSON.parse(String(row.payload_redacted)) as Record<string, unknown>;
+      if (
+        payload?.reason === 'retention_trim' &&
+        typeof payload.last_seq === 'number' &&
+        Number.isSafeInteger(payload.last_seq) &&
+        payload.last_seq > prunedThroughSeq
+      ) {
+        prunedThroughSeq = payload.last_seq;
+      }
+    }
+    return {
+      minSeq: bounds.min_seq === null || bounds.min_seq === undefined ? null : Number(bounds.min_seq),
+      maxSeq: bounds.max_seq === null || bounds.max_seq === undefined ? null : Number(bounds.max_seq),
+      prunedThroughSeq,
+    };
+  }
+  retentionGapsAfter(afterSeq: number, limit = 50): EventRow[] {
+    const safeLimit = Math.max(1, Math.min(MAX_PAGE_LIMIT, Math.floor(limit)));
+    const rows = this.db
+      .prepare("SELECT * FROM events WHERE type = 'gap' AND source_instance = 'retention' ORDER BY seq ASC")
+      .all() as Record<string, unknown>[];
+    const matched: EventRow[] = [];
+    for (const raw of rows) {
+      const event = this.parseRow(raw);
+      const lastSeq = event.payload_redacted.last_seq;
+      if (
+        event.payload_redacted.reason === 'retention_trim' &&
+        typeof lastSeq === 'number' &&
+        Number.isSafeInteger(lastSeq) &&
+        lastSeq > afterSeq
+      ) {
+        matched.push(event);
+        if (matched.length >= safeLimit) break;
+      }
+    }
+    return matched;
+  }
+  readPage(request: EventPageRequest = {}): EventPageResult {
+    const hasCursor = request.cursor !== undefined && request.cursor !== null;
+    const hasAfterSeq = request.afterSeq !== undefined && request.afterSeq !== null;
+    const decoded = hasCursor ? decodeEventCursor(request.cursor!) : null;
+
+    if (hasAfterSeq && (typeof request.afterSeq !== 'number' || !Number.isSafeInteger(request.afterSeq) || request.afterSeq < 0)) {
+      throw new Error('无效 afterSeq 参数');
+    }
+    if (decoded && hasAfterSeq && decoded.seq !== request.afterSeq) {
+      throw new Error('分页游标与 afterSeq 冲突');
+    }
+    if (request.project_id !== undefined && !SAFE_PROJECT_RE.test(request.project_id)) {
+      throw new Error('无效项目筛选标识');
+    }
+    if (decoded?.projectId !== undefined && request.project_id !== undefined && decoded.projectId !== request.project_id) {
+      throw new Error('分页游标与项目筛选不匹配');
+    }
+
+    const rawLimit = request.limit ?? DEFAULT_PAGE_LIMIT;
+    if (typeof rawLimit !== 'number' || !Number.isFinite(rawLimit) || !Number.isInteger(rawLimit) || rawLimit < 1) {
+      throw new Error('无效分页大小');
+    }
+    const effectiveLimit = Math.min(MAX_PAGE_LIMIT, rawLimit);
+
+    let effectiveMaxBytes = SNAPSHOT_LIMIT_BYTES;
+    if (request.maxBytes !== undefined) {
+      if (typeof request.maxBytes !== 'number' || !Number.isFinite(request.maxBytes) || request.maxBytes < MIN_PAGE_BYTES) {
+        throw new Error('无效分页字节上限');
+      }
+      effectiveMaxBytes = Math.min(SNAPSHOT_LIMIT_BYTES, Math.floor(request.maxBytes));
+    }
+
+    const startAfterSeq = hasAfterSeq ? request.afterSeq! : (decoded?.seq ?? 0);
+    const effectiveProjectId = request.project_id ?? decoded?.projectId;
+    const bounds = this.seqBounds();
+
+    if (
+      startAfterSeq > 0 &&
+      (startAfterSeq < bounds.prunedThroughSeq ||
+        (bounds.minSeq !== null && startAfterSeq < bounds.minSeq - 1) ||
+        startAfterSeq > (bounds.maxSeq ?? 0))
+    ) {
+      const hasMore = (bounds.maxSeq ?? 0) > 0;
+      const gaps = this.retentionGapsAfter(startAfterSeq, effectiveLimit);
+      const boundedGaps: EventRow[] = [];
+      for (const gap of gaps) {
+        const candidate: EventPageResult = {
+          events: [...boundedGaps, gap],
+          nextCursor: null,
+          hasMore,
+          resetRequired: true,
+        };
+        if (Buffer.byteLength(JSON.stringify(candidate), 'utf8') > effectiveMaxBytes) {
+          break;
+        }
+        boundedGaps.push(gap);
+      }
+      return { events: boundedGaps, nextCursor: null, hasMore, resetRequired: true };
+    }
+
+    let rows: Record<string, unknown>[];
+    if (effectiveProjectId !== undefined) {
+      if (request.includeGaps === true) {
+        rows = this.db
+          .prepare("SELECT * FROM events WHERE seq > ? AND (json_extract(entity_json, '$.project_id') = ? OR type = 'gap') ORDER BY seq ASC LIMIT ?")
+          .all(startAfterSeq, effectiveProjectId, effectiveLimit + 1) as Record<string, unknown>[];
+      } else {
+        rows = this.db
+          .prepare("SELECT * FROM events WHERE seq > ? AND json_extract(entity_json, '$.project_id') = ? ORDER BY seq ASC LIMIT ?")
+          .all(startAfterSeq, effectiveProjectId, effectiveLimit + 1) as Record<string, unknown>[];
+      }
+    } else {
+      rows = this.db
+        .prepare('SELECT * FROM events WHERE seq > ? ORDER BY seq ASC LIMIT ?')
+        .all(startAfterSeq, effectiveLimit + 1) as Record<string, unknown>[];
+    }
+
+    const pageEvents: EventRow[] = [];
+    let hasMore = false;
+    for (const raw of rows) {
+      if (pageEvents.length >= effectiveLimit) {
+        hasMore = true;
+        break;
+      }
+      const event = this.parseRow(raw);
+      const candidateCursor = encodeEventCursor(event.seq!, effectiveProjectId);
+      const candidatePayload: EventPageResult = {
+        events: [...pageEvents, event],
+        nextCursor: candidateCursor,
+        hasMore: false,
+        resetRequired: false,
+      };
+      if (Buffer.byteLength(JSON.stringify(candidatePayload), 'utf8') > effectiveMaxBytes) {
+        if (pageEvents.length === 0) {
+          throw new Error('单条事件超过分页字节上限');
+        }
+        hasMore = true;
+        break;
+      }
+      pageEvents.push(event);
+    }
+
+    const nextCursor =
+      pageEvents.length > 0
+        ? encodeEventCursor(pageEvents[pageEvents.length - 1].seq!, effectiveProjectId)
+        : startAfterSeq > 0
+          ? encodeEventCursor(startAfterSeq, effectiveProjectId)
+          : null;
+
+    return {
+      events: pageEvents,
+      nextCursor,
+      hasMore,
+      resetRequired: false,
+    };
+  }
   addLink(link:LinkRow) { this.db.prepare('INSERT OR REPLACE INTO links_or_bindings(link_id,from_type,from_id,to_type,to_id,relation,evidence_ref,confidence,valid_from,valid_to) VALUES(?,?,?,?,?,?,?,?,?,?)').run(link.link_id,link.from_type,link.from_id,link.to_type,link.to_id,link.relation,link.evidence_ref,link.confidence,link.valid_from,link.valid_to); }
   links():LinkRow[] { return this.db.prepare('SELECT * FROM links_or_bindings ORDER BY valid_from,link_id').all() as unknown as LinkRow[]; }
   checkpoints():CheckpointRow[] { const rows=this.db.prepare('SELECT * FROM checkpoints_and_gaps').all() as Record<string,unknown>[];return rows.map(r=>({...r,cursor_json:JSON.parse(String(r.cursor_json))}) as unknown as CheckpointRow); }
   checkpoint(source:string):CheckpointRow|null {const r=this.db.prepare('SELECT * FROM checkpoints_and_gaps WHERE source_instance=?').get(source) as Record<string,unknown>|undefined;return r?{...r,cursor_json:JSON.parse(String(r.cursor_json))} as unknown as CheckpointRow:null;}
-  recent(limit=100):EventRow[] {const rows=this.db.prepare('SELECT * FROM events ORDER BY seq DESC LIMIT ?').all(Math.min(20000,Math.max(1,limit))) as Record<string,unknown>[];return rows.reverse().map(r=>({...r,seq:Number(r.seq),entity_json:JSON.parse(String(r.entity_json)),payload_redacted:JSON.parse(String(r.payload_redacted))}) as unknown as EventRow);}
+  recent(limit=100):EventRow[] {const rows=this.db.prepare('SELECT * FROM events ORDER BY seq DESC LIMIT ?').all(Math.min(20000,Math.max(1,limit))) as Record<string,unknown>[];return rows.reverse().map(r=>this.parseRow(r));}
   close(){this.db.close();}
 }
