@@ -3,6 +3,7 @@
 面向 Orca 多席位 Bots 协作的**只读、零 Hook 可视化插件**（`seat-observer`）：提供主区宽画布四区指挥台、右侧精简态势栏、追加式三表事件仓、证据分级拓扑（依赖实线 / 消息脉冲 / 推断虚线）与局部时间轴回放。
 
 > 协作规范、模块领地与 PR 流程见 [docs/collaboration.md](./docs/collaboration.md)。
+> 数据源支持矩阵见 [docs/source-support-matrix.md](./docs/source-support-matrix.md)，身份映射与证据核验模板见 [docs/id-mapping-evidence.md](./docs/id-mapping-evidence.md)。
 
 ## 安全与只读边界
 
