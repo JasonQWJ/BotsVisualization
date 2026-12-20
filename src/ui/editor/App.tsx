@@ -1,16 +1,7 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import {
-  ReactFlow,
-  Background,
-  Controls,
-  MarkerType,
-  type Node,
-  type Edge,
-} from '@xyflow/react';
-import '@xyflow/react/dist/style.css';
-import { SEATS, type JsonValue, type SeatId } from '../../protocol';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { JsonValue, SeatId } from '../../protocol';
 import { project } from '../../worker/domain/projection';
-import { useCockpit, connect } from '../store/cockpit-store';
+import { useCockpit, connect, notifyEditorDocumentReady } from '../store/cockpit-store';
 import { zh } from '../locales/zh-CN';
 import {
   buildSeatTelemetryMap,
@@ -22,53 +13,94 @@ import {
   formatTps,
 } from '../telemetry';
 import {
+  SEAT_STAGE_GROUPS,
+  buildAttentionItems,
+  buildDisplaySnapshot,
+  buildMilestones,
+  buildPanoramaConnectors,
+  buildProjectModels,
+  buildProjectNameMap,
+  buildRecentHandoffs,
+  buildRoleCardModels,
+  cleanHumanText,
+  classifyTimelineKind,
+  computeConnectedPath,
+  formatClockTime,
+  formatSeatStatus,
+  getSeatMeta,
+  type PanoramaConnector,
+} from '../human-display';
+import {
   buildEvidenceChain,
   buildGapIntervals,
   computeTimelineDomain,
   formatDuration,
   formatPayloadItems,
-  formatPayloadValue,
   isGapEvent,
-  resolveEventSeatLabels,
   resolveInspectorSubject,
   synthesizeUnloadedSeqGapEvents,
+  type GapInterval,
 } from './evidence-model';
 
-const EVENT_WINDOW_LIMIT = 400;
+const GAP_INLINE_LABEL_MIN_WIDTH_PCT = 13;
 
-const eventLabels: Record<string, string> = {
-  dispatch: '派发',
-  needs_you: '需要你',
-  failure: '失败',
-  retry: '重试',
-  done: '完成',
-  qa_reject: '审核打回',
-  gap: '采集缺口',
-  agent_status: 'Agent 状态',
-  state_observed: '状态快照',
-  usage: '用量',
-  session_observed: '会话观测',
-};
+type CanvasViewMode = 'panorama' | 'projects';
+type DrawerTabMode = 'overview' | 'evidence';
 
-const labels: Record<string, string> = {
-  working: '执行中',
-  waiting_human: '等待人',
-  source_error: '来源异常',
-  suspected_stall: '疑似停滞',
-  blocked: '阻塞',
-  done: '完成',
-  idle: '空闲',
-  unknown: '未知',
-};
+interface MeasuredConnector {
+  connector: PanoramaConnector;
+  d: string;
+  pulseX: number;
+  pulseY: number;
+}
 
-const edgeKindLabels: Record<string, string> = {
-  dependency: '任务依赖',
-  message: '消息流',
-  inferred: '推断关系',
-};
+function gapHumanSummary(gap: GapInterval): string {
+  const timeRange = gap.isPointFallback
+    ? formatClockTime(gap.fromIso) || '该时刻'
+    : `${formatClockTime(gap.fromIso)}–${formatClockTime(gap.toIso)}`;
+  if (gap.isOpen) {
+    return `${timeRange} 采集覆盖仍在恢复中；该段内不判断团队状态，不视为空闲。`;
+  }
+  switch (gap.category) {
+    case 'retention':
+      return `${timeRange} 历史记录已超过保留窗口；该段内不判断团队状态。`;
+    case 'capacity':
+      return `${timeRange} 采集触发容量保护暂停；该段内不判断团队状态。`;
+    case 'collector':
+      return `${timeRange} 采集覆盖不完整；该段内不判断团队状态，不视为空闲。`;
+    default:
+      return `${timeRange} 该时段覆盖不完整；不将缺口视为空闲或无活动。`;
+  }
+}
 
-function isSeatId(value: string): value is SeatId {
-  return (SEATS as readonly string[]).includes(value);
+function gapHumanTitle(gap: GapInterval): string {
+  if (gap.isOpen) return '持续中的覆盖缺口';
+  switch (gap.category) {
+    case 'retention':
+      return '历史保留裁剪';
+    case 'capacity':
+      return '容量保护暂停';
+    case 'collector':
+      return '采集覆盖不完整';
+    default:
+      return '覆盖缺口';
+  }
+}
+
+function Avatar({
+  mark,
+  tone,
+  size = 'md',
+}: {
+  mark: string;
+  tone: string;
+  size?: 'sm' | 'md';
+}) {
+  return (
+    <span className={`avatar ${tone}${size === 'sm' ? ' avatar-sm' : ''}`} aria-hidden="true">
+      {mark}
+    </span>
+  );
 }
 
 export function App() {
@@ -90,20 +122,41 @@ export function App() {
     setServerProjectScope,
     dismissResetNotice,
   } = useCockpit();
-  const [query, setQuery] = useState('');
-  const [projectId, setProjectId] = useState('');
-  const [manualProjectId, setManualProjectId] = useState('');
-  const [state, setState] = useState('');
-  const [confidence, setConfidence] = useState('');
+
+  const [viewMode, setViewMode] = useState<CanvasViewMode>('panorama');
+  const [projectFilterSeat, setProjectFilterSeat] = useState<SeatId | null>(null);
+  const [expandedParallelSeats, setExpandedParallelSeats] = useState<SeatId[]>([]);
   const [showInferred, setShowInferred] = useState(true);
-  const [collapsed, setCollapsed] = useState<string[]>([]);
-  const [focusUnlinked, setFocusUnlinked] = useState(false);
+  const [hoveredSeat, setHoveredSeat] = useState<SeatId | null>(null);
+  const [hoveredConnectorId, setHoveredConnectorId] = useState<string | null>(null);
+  const [hoveredGap, setHoveredGap] = useState<GapInterval | null>(null);
+  const [manualProjectId, setManualProjectId] = useState('');
   const [replayAt, setReplayAt] = useState<number | null>(null);
   const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState(1);
-  const [eventWindowExpanded, setEventWindowExpanded] = useState(false);
+  const [drawerTab, setDrawerTab] = useState<DrawerTabMode>('overview');
+  const [measuredPaths, setMeasuredPaths] = useState<MeasuredConnector[]>([]);
 
-  useEffect(() => connect('editor'), []);
+  const canvasBodyRef = useRef<HTMLDivElement | null>(null);
+  const cardRefs = useRef<Map<SeatId, HTMLElement>>(new Map());
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const sheetRef = useRef<HTMLDivElement | null>(null);
+  const pressedOutsideRef = useRef(false);
+  const prevSelectedRef = useRef<string | null>(null);
+  const drawerTabRefs = useRef<Record<DrawerTabMode, HTMLButtonElement | null>>({
+    overview: null,
+    evidence: null,
+  });
+  const viewTabRefs = useRef<Record<CanvasViewMode, HTMLButtonElement | null>>({
+    panorama: null,
+    projects: null,
+  });
+
+  // Notify Orca custom editor host immediately on mount (zero 5s document warning).
+  useEffect(() => {
+    notifyEditorDocumentReady();
+    connect('editor');
+  }, []);
 
   const ordered = useMemo(
     () =>
@@ -115,18 +168,6 @@ export function App() {
       ),
     [snapshot],
   );
-
-  const seqBounds = useMemo(() => {
-    let minSeq: number | null = null;
-    let maxSeq: number | null = null;
-    for (const event of ordered) {
-      if (typeof event.seq === 'number' && Number.isSafeInteger(event.seq) && event.seq > 0) {
-        if (minSeq === null || event.seq < minSeq) minSeq = event.seq;
-        if (maxSeq === null || event.seq > maxSeq) maxSeq = event.seq;
-      }
-    }
-    return { minSeq, maxSeq };
-  }, [ordered]);
 
   const unloadedSeqGapEvents = useMemo(
     () =>
@@ -161,26 +202,41 @@ export function App() {
       ),
     [timelineSourceEvents, start, sliderMax, snapshot?.open_gaps, snapshot?.generated_at],
   );
+
   const openGapCount = useMemo(
     () => gapIntervals.filter(g => g.isOpen).length,
     [gapIntervals],
   );
 
+  const activeReplayGaps = useMemo(
+    () =>
+      replayAt === null
+        ? []
+        : gapIntervals.filter(g => replayAt >= g.fromMs && replayAt <= g.toMs),
+    [gapIntervals, replayAt],
+  );
+  const inReplayGap = replayAt !== null && activeReplayGaps.length > 0;
+
   useEffect(() => {
     if (!playing || replayAt === null) return;
+    const stepMs = Math.max(250, Math.round(sliderSpan / 120));
     const timer = setInterval(
       () =>
         setReplayAt(t => {
           if (t === null) return null;
-          const next = Math.min(end, t + 250 * speed);
-          if (next >= end) setPlaying(false);
+          const next = Math.min(end, t + stepMs * speed);
+          if (next >= end) {
+            setPlaying(false);
+            return null;
+          }
           return next;
         }),
-      250,
+      220,
     );
     return () => clearInterval(timer);
-  }, [playing, replayAt === null, speed, end]);
+  }, [playing, replayAt === null, speed, end, sliderSpan]);
 
+  const isReplay = replayAt !== null;
   const atIso = useMemo(
     () =>
       replayAt === null
@@ -189,7 +245,7 @@ export function App() {
     [replayAt, snapshot?.generated_at, end],
   );
 
-  const view = useMemo(() => {
+  const displayView = useMemo(() => {
     if (!snapshot) return null;
     const sourceAt =
       replayAt === null
@@ -204,133 +260,270 @@ export function App() {
       unloadedSeqGapEvents.length > 0
         ? [...snapshot.events, ...unloadedSeqGapEvents]
         : snapshot.events;
-    const result = project(projectionEvents, snapshot.links ?? [], sourceAt, atIso, snapshot.version);
-    return { ...result, mode: snapshot.mode };
-  }, [snapshot, unloadedSeqGapEvents, replayAt, atIso]);
+    const projected = project(
+      projectionEvents,
+      snapshot.links ?? [],
+      sourceAt,
+      atIso,
+      snapshot.version,
+    );
+    return buildDisplaySnapshot(projected, snapshot, atIso, isReplay);
+  }, [snapshot, unloadedSeqGapEvents, replayAt, atIso, isReplay]);
+
+  const effectiveLinks = snapshot?.links ?? displayView?.links ?? [];
 
   const seatTelemetryMap = useMemo(
     () =>
-      view
+      displayView
         ? buildSeatTelemetryMap({
-            events: view.events,
-            links: snapshot?.links ?? view.links ?? [],
-            seats: view.seats,
-            fallbackSeats: snapshot?.seats,
+            events: displayView.events,
+            links: effectiveLinks,
+            seats: displayView.seats,
+            fallbackSeats: isReplay ? undefined : snapshot?.seats,
             atIso,
-            isReplay: replayAt !== null,
+            isReplay,
           })
         : new Map(),
-    [view, snapshot?.links, snapshot?.seats, atIso, replayAt],
+    [displayView, effectiveLinks, snapshot?.seats, atIso, isReplay],
   );
 
-  const seatProjectsMap = useMemo(() => {
-    const map = new Map<SeatId, string[]>();
-    for (const n of view?.nodes ?? []) {
-      if (n.seat && n.project_ids?.length) {
-        map.set(n.seat, [...new Set(n.project_ids)].sort());
-      }
-    }
-    return map;
-  }, [view?.nodes]);
-
-  const eventSeatLabels = useMemo(
+  const roleModels = useMemo(
     () =>
-      resolveEventSeatLabels(
-        ordered,
-        snapshot?.links ?? view?.links ?? [],
+      displayView
+        ? buildRoleCardModels({
+            view: displayView,
+            links: effectiveLinks,
+            telemetryMap: seatTelemetryMap,
+            atIso,
+            isReplay,
+            inReplayGap,
+          })
+        : [],
+    [displayView, effectiveLinks, seatTelemetryMap, atIso, isReplay, inReplayGap],
+  );
+
+  const roleById = useMemo(
+    () => new Map(roleModels.map(r => [r.id, r])),
+    [roleModels],
+  );
+
+  const allProjects = useMemo(
+    () =>
+      displayView
+        ? buildProjectModels({
+            view: displayView,
+            roleModels,
+            links: effectiveLinks,
+            atIso,
+            isReplay,
+            inReplayGap,
+          })
+        : [],
+    [displayView, roleModels, effectiveLinks, atIso, isReplay, inReplayGap],
+  );
+
+  const filteredProjects = useMemo(
+    () =>
+      projectFilterSeat
+        ? allProjects.filter(p => p.members.some(m => m.seatId === projectFilterSeat))
+        : allProjects,
+    [allProjects, projectFilterSeat],
+  );
+
+  const projectNameMap = useMemo(
+    () => (displayView ? buildProjectNameMap(displayView, isReplay) : new Map<string, string>()),
+    [displayView, isReplay],
+  );
+
+  const connectors = useMemo(
+    () =>
+      displayView
+        ? buildPanoramaConnectors({
+            view: displayView,
+            links: effectiveLinks,
+            atIso,
+            showInferred,
+            inReplayGap,
+          })
+        : [],
+    [displayView, effectiveLinks, atIso, showInferred, inReplayGap],
+  );
+
+  const connectedPath = useMemo(
+    () => computeConnectedPath(connectors, hoveredSeat, hoveredConnectorId),
+    [connectors, hoveredSeat, hoveredConnectorId],
+  );
+  const hasHighlight = Boolean(hoveredSeat || hoveredConnectorId);
+
+  const attentionItems = useMemo(
+    () =>
+      displayView
+        ? buildAttentionItems({
+            roleModels,
+            view: displayView,
+            links: effectiveLinks,
+            atIso,
+            inReplayGap,
+          })
+        : [],
+    [displayView, roleModels, effectiveLinks, atIso, inReplayGap],
+  );
+
+  const recentHandoffs = useMemo(
+    () =>
+      displayView
+        ? buildRecentHandoffs({
+            view: displayView,
+            links: effectiveLinks,
+            connectors,
+            atIso,
+            inReplayGap,
+          })
+        : [],
+    [displayView, effectiveLinks, connectors, atIso, inReplayGap],
+  );
+
+  const milestones = useMemo(
+    () =>
+      buildMilestones({
+        orderedEvents: ordered,
+        links: effectiveLinks,
+        startMs: start,
+        endMs: sliderMax,
         atIso,
-        replayAt !== null,
-      ),
-    [ordered, snapshot?.links, view?.links, atIso, replayAt],
+      }),
+    [ordered, effectiveLinks, start, sliderMax, atIso],
   );
 
-  const projects = useMemo(
+  const activeMembersCount = useMemo(
     () =>
-      [
-        ...new Set([
-          ...knownProjects,
-          ...(snapshot?.events ?? [])
-            .map(e => e.entity_json.project_id)
-            .filter((x): x is string => !!x),
-        ]),
-      ].sort(),
-    [knownProjects, snapshot],
+      roleModels.filter(r =>
+        ['working', 'waiting_human', 'blocked', 'suspected_stall'].includes(r.state),
+      ).length,
+    [roleModels],
   );
 
-  const visible = useMemo(() => {
-    if (!view) return [];
-    return view.nodes.filter(n => {
-      const e = view.events.find(x => x.event_id === n.event_id);
-      const seat = n.seat ? view.seats.find(s => s.id === n.seat) : undefined;
-      if (projectId && n.project_id !== projectId && !n.project_ids?.includes(projectId))
-        return false;
-      if (
-        n.kind !== 'project' &&
-        ((n.project_id && collapsed.includes(n.project_id)) ||
-          (n.project_ids?.length && n.project_ids.every(p => collapsed.includes(p))))
-      )
-        return false;
-      if (state && (seat?.state ?? e?.payload_redacted.state ?? 'unknown') !== state) return false;
-      if (confidence && (e?.confidence ?? 'unknown') !== confidence) return false;
-      if (
-        query &&
-        !`${n.label} ${JSON.stringify(e?.entity_json ?? {})}`
-          .toLowerCase()
-          .includes(query.toLowerCase())
-      )
-        return false;
-      return true;
-    });
-  }, [view, projectId, collapsed, state, confidence, query]);
+  // Measure card positions and build smooth SVG Bézier connectors.
+  const measureConnectors = useCallback(() => {
+    const body = canvasBodyRef.current;
+    if (!body || viewMode !== 'panorama' || connectors.length === 0) {
+      setMeasuredPaths([]);
+      return;
+    }
+    const box = body.getBoundingClientRect();
+    if (box.width < 680) {
+      setMeasuredPaths([]);
+      return;
+    }
 
-  const nodes = useMemo<Node[]>(
-    () =>
-      visible.map(n => ({
-        id: n.id,
-        position: { x: n.x, y: n.y },
-        data: { label: n.label },
-        type: 'default',
-      })),
-    [visible],
-  );
+    const next: MeasuredConnector[] = [];
+    for (const conn of connectors) {
+      const fromEl = cardRefs.current.get(conn.fromSeat);
+      const toEl = cardRefs.current.get(conn.toSeat);
+      if (!fromEl || !toEl) continue;
+      const a = fromEl.getBoundingClientRect();
+      const b = toEl.getBoundingClientRect();
+      const fromStage = getSeatMeta(conn.fromSeat).stage;
+      const toStage = getSeatMeta(conn.toSeat).stage;
 
-  const edges = useMemo<Edge[]>(() => {
-    const ids = new Set(visible.map(n => n.id));
-    return (view?.edges ?? [])
-      .filter(
-        e =>
-          ids.has(e.from) &&
-          ids.has(e.to) &&
-          (showInferred || e.kind !== 'inferred') &&
-          (!confidence || e.confidence === confidence),
-      )
-      .map(e => ({
-        id: e.id,
-        source: e.from,
-        target: e.to,
-        animated: e.kind === 'message',
-        markerEnd: { type: MarkerType.ArrowClosed },
-        style: {
-          stroke:
-            e.kind === 'message' ? '#45d6bf' : e.kind === 'inferred' ? '#e5aa51' : '#899bc1',
-          strokeWidth: 2,
-          strokeDasharray: e.kind === 'inferred' ? '5 5' : undefined,
-        },
-      }));
-  }, [view, visible, showInferred, confidence]);
+      let d: string;
+      let pulseX: number;
+      let pulseY: number;
 
+      if (fromStage === toStage) {
+        // Same-column connector (e.g., assistant -> coordinator)
+        const sx = a.left - box.left + a.width / 2;
+        const sy = a.bottom - box.top - 1;
+        const tx = b.left - box.left + b.width / 2;
+        const ty = b.top - box.top + 1;
+        d = `M ${sx.toFixed(1)} ${sy.toFixed(1)} C ${sx.toFixed(1)} ${(sy + 8).toFixed(1)}, ${tx.toFixed(1)} ${(ty - 8).toFixed(1)}, ${tx.toFixed(1)} ${ty.toFixed(1)}`;
+        pulseX = (sx + tx) / 2;
+        pulseY = (sy + ty) / 2;
+      } else {
+        const leftToRight = fromStage < toStage;
+        const sx = leftToRight ? a.right - box.left - 1 : a.left - box.left + 1;
+        const sy = a.top - box.top + a.height / 2;
+        const tx = leftToRight ? b.left - box.left + 1 : b.right - box.left - 1;
+        const ty = b.top - box.top + b.height / 2;
+        const span = Math.abs(tx - sx);
+        if (Math.abs(toStage - fromStage) >= 2) {
+          // Cross-stage arc clears intermediate column cards cleanly.
+          const lift = Math.min(a.top, b.top) - box.top - 14;
+          const cp1x = sx + (leftToRight ? 24 : -24);
+          const cp2x = tx + (leftToRight ? -24 : 24);
+          d = `M ${sx.toFixed(1)} ${sy.toFixed(1)} C ${cp1x.toFixed(1)} ${lift.toFixed(1)}, ${cp2x.toFixed(1)} ${lift.toFixed(1)}, ${tx.toFixed(1)} ${ty.toFixed(1)}`;
+          pulseX = (sx + tx) / 2;
+          pulseY = (sy + ty) / 2 * 0.25 + lift * 0.75;
+        } else {
+          const dx = Math.max(18, span * 0.42) * (leftToRight ? 1 : -1);
+          d = `M ${sx.toFixed(1)} ${sy.toFixed(1)} C ${(sx + dx).toFixed(1)} ${sy.toFixed(1)}, ${(tx - dx).toFixed(1)} ${ty.toFixed(1)}, ${tx.toFixed(1)} ${ty.toFixed(1)}`;
+          pulseX = 0.125 * sx + 0.375 * (sx + dx) + 0.375 * (tx - dx) + 0.125 * tx;
+          pulseY = (sy + ty) / 2;
+        }
+      }
+      next.push({ connector: conn, d, pulseX, pulseY });
+    }
+    setMeasuredPaths(next);
+  }, [connectors, viewMode]);
+
+  useLayoutEffect(() => {
+    const raf = requestAnimationFrame(measureConnectors);
+    return () => cancelAnimationFrame(raf);
+  }, [measureConnectors, expandedParallelSeats, roleModels, snapshot]);
+
+  useEffect(() => {
+    const body = canvasBodyRef.current;
+    if (!body) return;
+    const onResize = () => requestAnimationFrame(measureConnectors);
+    window.addEventListener('resize', onResize);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(onResize);
+      ro.observe(body);
+    }
+    return () => {
+      window.removeEventListener('resize', onResize);
+      ro?.disconnect();
+    };
+  }, [measureConnectors]);
+
+  // Native <dialog> open/close lifecycle synced to `selected`.
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    const wasSelected = prevSelectedRef.current;
+    prevSelectedRef.current = selected;
+
+    if (selected !== null) {
+      // Reset to human-readable overview tab when newly opening drawer from closed state.
+      if (wasSelected === null) {
+        setDrawerTab('overview');
+      }
+      if (!dialog.open) {
+        try {
+          dialog.showModal();
+        } catch {
+          dialog.setAttribute('open', '');
+        }
+      }
+    } else if (dialog.open) {
+      dialog.close();
+    }
+  }, [selected]);
+
+  // Inspector / Drawer subject & 4-stage evidence chain
   const subject = useMemo(
     () =>
       resolveInspectorSubject({
         selected,
-        view,
+        view: displayView,
         ordered: timelineSourceEvents,
         gapIntervals,
         replayAt,
         snapshot,
         atIso,
       }),
-    [selected, view, timelineSourceEvents, gapIntervals, replayAt, snapshot, atIso],
+    [selected, displayView, timelineSourceEvents, gapIntervals, replayAt, snapshot, atIso],
   );
 
   const {
@@ -340,33 +533,38 @@ export function App() {
     evidence,
     activeGaps,
     primaryGap,
-    secondaryActiveGaps,
     hasSubject,
     notOccurredYet,
     futureLabel,
     futureObservedAt,
   } = subject;
-  const selectedSeat = node?.seat ? view?.seats.find(s => s.id === node.seat) : undefined;
-  const activeGapIsOpen = activeGaps.some(g => g.isOpen);
 
-  const resolvedEvidenceSeatId = useMemo<SeatId | null>(() => {
-    if (selectedSeat) return selectedSeat.id;
-    if (!evidence || primaryGap) return null;
-    const label = eventSeatLabels.get(evidence.event_id);
-    if (!label) return null;
-    const normalized = label.replace(/ · 绑定$/, '');
-    return isSeatId(normalized) ? normalized : null;
-  }, [selectedSeat, evidence, primaryGap, eventSeatLabels]);
+  const selectedSeatId = useMemo<SeatId | null>(() => {
+    if (node?.seat) return node.seat;
+    if (selected && selected.startsWith('seat:')) {
+      const candidate = selected.slice(5);
+      if (roleById.has(candidate as SeatId)) return candidate as SeatId;
+    }
+    if (evidence && !primaryGap && evidence.entity_json.agy_seat) {
+      return evidence.entity_json.agy_seat;
+    }
+    return null;
+  }, [node, selected, evidence, primaryGap, roleById]);
 
+  const selectedRole = selectedSeatId ? (roleById.get(selectedSeatId) ?? null) : null;
+  const selectedSeatTelemetry = selectedSeatId ? (seatTelemetryMap.get(selectedSeatId) ?? null) : null;
   const selectedEventTelemetry = useMemo(
     () => (evidence && !primaryGap ? extractEventTelemetry(evidence) : null),
     [evidence, primaryGap],
   );
-  const selectedSeatTelemetry = resolvedEvidenceSeatId
-    ? (seatTelemetryMap.get(resolvedEvidenceSeatId) ?? null)
-    : null;
-  const inspectorUsageTokens =
-    selectedSeatTelemetry?.totalTokens ?? selectedSeat?.usage_tokens ?? null;
+
+  const selectedConnector = useMemo(
+    () =>
+      selected
+        ? (connectors.find(c => c.id === selected || c.selectId === selected) ?? null)
+        : null,
+    [connectors, selected],
+  );
 
   const chain = useMemo(
     () =>
@@ -377,10 +575,10 @@ export function App() {
             node,
             edge,
             primaryGap,
-            view,
+            view: displayView,
             snapshot,
             atIso,
-            isReplay: replayAt !== null,
+            isReplay,
             notOccurredYet,
             futureLabel,
             futureObservedAt,
@@ -393,10 +591,10 @@ export function App() {
       node,
       edge,
       primaryGap,
-      view,
+      displayView,
       snapshot,
       atIso,
-      replayAt,
+      isReplay,
       notOccurredYet,
       futureLabel,
       futureObservedAt,
@@ -415,36 +613,277 @@ export function App() {
     [evidence],
   );
 
-  const filteredOrderedEvents = useMemo(
-    () =>
-      projectId
-        ? ordered.filter(e => e.entity_json.project_id === projectId || isGapEvent(e))
-        : ordered,
-    [ordered, projectId],
-  );
-
-  const displayedEvents = useMemo(() => {
-    if (eventWindowExpanded || filteredOrderedEvents.length <= EVENT_WINDOW_LIMIT) {
-      return filteredOrderedEvents;
+  const drawerContent = useMemo(() => {
+    if (primaryGap) {
+      return {
+        eyebrow: primaryGap.isOpen ? '覆盖状态 · 进行中' : '覆盖状态',
+        title: gapHumanTitle(primaryGap),
+        lead: gapHumanSummary(primaryGap),
+        body: '该时间段内的活动未获完整采集覆盖，不能将缺口视为团队空闲、已完成或无进展。',
+        projectText: null as string | null,
+        statusText: primaryGap.isOpen ? '持续缺口' : '覆盖缺口',
+        qaText: null as string | null,
+        timeText: primaryGap.isPointFallback
+          ? formatClockTime(primaryGap.fromIso)
+          : `${formatClockTime(primaryGap.fromIso)}–${formatClockTime(primaryGap.toIso)}（${formatDuration(primaryGap.durationMs)}）`,
+      };
     }
-    const tailStart = filteredOrderedEvents.length - EVENT_WINDOW_LIMIT;
-    return filteredOrderedEvents.filter(
-      (e, idx) => idx >= tailStart || isGapEvent(e) || e.event_id === selected,
-    );
-  }, [filteredOrderedEvents, eventWindowExpanded, selected]);
+    if (selectedConnector) {
+      const inferred = selectedConnector.kind === 'inferred';
+      return {
+        eyebrow: inferred ? '推断关联' : selectedConnector.kind === 'message' ? '已观测交接' : '已观测依赖',
+        title: selectedConnector.title,
+        lead: inReplayGap
+          ? '这段时间采集覆盖不完整，不判断该协作关联的当前状态。'
+          : selectedConnector.summary,
+        body: inferred
+          ? '当前仅代表存在关联线索，尚未证实为直接交接；可在「技术证据」中核验原始绑定与置信度。'
+          : selectedConnector.kind === 'message'
+            ? '基于已观测事件记录确认的角色交接关系。'
+            : '基于已观测任务依赖关系确认的协作连接。',
+        projectText: null as string | null,
+        statusText: inferred ? '推断关联' : '精确证据',
+        qaText: null as string | null,
+        timeText: selectedConnector.timeLabel || null,
+      };
+    }
+    if (selectedRole && (!found || selected === selectedRole.selectId || selected?.startsWith('seat:'))) {
+      return {
+        eyebrow: '团队角色',
+        title: `${selectedRole.meta.roleName} · ${selectedRole.id}`,
+        lead:
+          inReplayGap
+            ? '当前回放时刻覆盖不足，以下仅保留最后已知上下文。'
+            : selectedRole.summary ?? selectedRole.meta.roleSub,
+        body: selectedRole.taskTitle,
+        projectText: selectedRole.projectLabel,
+        statusText: selectedRole.statusLabel,
+        qaText:
+          selectedRole.qaApplicable && selectedRole.qaRound !== null
+            ? `QA 第 ${selectedRole.qaRound} / 2 轮`
+            : null,
+        timeText: isReplay ? `回放 ${formatClockTime(atIso)}` : formatClockTime(atIso),
+      };
+    }
+    if (notOccurredYet) {
+      return {
+        eyebrow: '回放时刻提示',
+        title: '该记录在当前时刻尚未产生',
+        lead: '当前回放游标早于这条记录的观测时间，无法提前展示未来状态。',
+        body: '将时间轴向后拖动或点击 LIVE 查看后续进展。',
+        projectText: null as string | null,
+        statusText: '尚未发生',
+        qaText: null as string | null,
+        timeText: futureObservedAt ? `首次出现于 ${formatClockTime(futureObservedAt)}` : null,
+      };
+    }
+    if (evidence) {
+      const kind = classifyTimelineKind(evidence);
+      const kindEyebrow: Record<string, string> = {
+        assignment: '任务分派',
+        handoff: '协作交接',
+        decision: '待你决定',
+        qa_feedback: 'QA 反馈',
+        blocked: '推进受阻',
+        completed: '阶段完成',
+        gap: '覆盖缺口',
+        other: '观测记录',
+      };
+      const pid = evidence.entity_json.project_id;
+      const pName =
+        cleanHumanText(evidence.project_name, 48) ??
+        (pid ? projectNameMap.get(pid) ?? '未命名项目' : null);
+      const rawTitle =
+        cleanHumanText(evidence.task_title, 60) ??
+        cleanHumanText(evidence.event_label, 48) ??
+        selectedRole?.taskTitle ??
+        kindEyebrow[kind] ??
+        '进度记录';
+      const rawState = evidence.payload_redacted?.state;
+      const statusText = selectedRole
+        ? selectedRole.statusLabel
+        : rawState === 'waiting' || rawState === 'waiting_human' || kind === 'decision'
+          ? '等待你'
+          : rawState === 'blocked' || kind === 'blocked'
+            ? '受阻'
+            : rawState === 'done' || kind === 'completed'
+              ? '已完成'
+              : formatSeatStatus(selectedSeatId ?? 'worker-a', 'working', inReplayGap).label;
+
+      return {
+        eyebrow: kindEyebrow[kind] ?? '观测记录',
+        title: rawTitle,
+        lead:
+          cleanHumanText(evidence.summary, 140) ??
+          selectedRole?.summary ??
+          '已记录此条协作状态变化，完整原始字段与关联链可在「技术证据」查看。',
+        body: selectedRole
+          ? `${selectedRole.meta.roleName} · ${rawTitle}`
+          : rawTitle,
+        projectText: pName,
+        statusText,
+        qaText:
+          selectedRole?.qaApplicable && selectedRole.qaRound !== null
+            ? `QA 第 ${selectedRole.qaRound} / 2 轮`
+            : null,
+        timeText: formatClockTime(evidence.source_time ?? evidence.observed_at),
+      };
+    }
+    return {
+      eyebrow: '详情',
+      title: selectedRole ? `${selectedRole.meta.roleName}` : '未归属记录',
+      lead: '该记录暂未关联到特定角色或项目，可在「技术证据」查看原始信息。',
+      body: '暂无更多人类可读摘要。',
+      projectText: null as string | null,
+      statusText: '待核验',
+      qaText: null as string | null,
+      timeText: null as string | null,
+    };
+  }, [
+    primaryGap,
+    selectedConnector,
+    selectedRole,
+    found,
+    selected,
+    notOccurredYet,
+    futureObservedAt,
+    evidence,
+    projectNameMap,
+    selectedSeatId,
+    inReplayGap,
+    isReplay,
+    atIso,
+  ]);
+
+  const overviewTelemetry = useMemo(() => {
+    if (isReplay || primaryGap || selectedConnector) return null;
+    const t = selectedSeatTelemetry;
+    if (t && t.hasDetailedTelemetry) {
+      return {
+        heading: t.fromUsageToday && t.windowDate ? `今日用量 · ${t.windowDate}` : '今日用量',
+        model: t.model,
+        inputTokens: t.inputTokens,
+        outputTokens: t.outputTokens,
+        cacheReadTokens: t.cacheReadTokens,
+        cacheHitRate: t.cacheHitRate,
+        ttftMs: t.ttftMs,
+        speedTps: t.tokensPerSec,
+        requests: t.requests,
+        quotaFraction: t.quotaFraction,
+      };
+    }
+    if (selectedEventTelemetry) {
+      return {
+        heading: '遥测记录',
+        model: selectedEventTelemetry.model,
+        inputTokens: selectedEventTelemetry.inputTokens,
+        outputTokens: selectedEventTelemetry.outputTokens,
+        cacheReadTokens: selectedEventTelemetry.cacheReadTokens,
+        cacheHitRate: selectedEventTelemetry.cacheHitRate,
+        ttftMs: selectedEventTelemetry.ttftMs,
+        speedTps: selectedEventTelemetry.tokensPerSec,
+        requests: null,
+        quotaFraction: selectedEventTelemetry.quotaFraction,
+      };
+    }
+    return null;
+  }, [isReplay, primaryGap, selectedConnector, selectedSeatTelemetry, selectedEventTelemetry]);
 
   const playheadMs = replayAt ?? end;
   const playheadPct = Math.min(100, Math.max(0, ((playheadMs - start) / sliderSpan) * 100));
+  const showSizeHelper = Boolean(error && /512\s*KiB|snapshot_too_large/i.test(error));
 
-  const step = (direction: number) => {
-    const current = replayAt ?? end;
-    const next =
-      direction < 0
-        ? [...stepTimes].reverse().find(t => t < current)
-        : stepTimes.find(t => t > current);
-    setReplayAt(next ?? (direction < 0 ? start : end));
-    setPlaying(false);
+  const latestHandoff = recentHandoffs[0] ?? null;
+  const unlinkedCount = displayView?.unlinked?.length ?? 0;
+
+  const toggleParallelExpand = (seatId: SeatId) => {
+    setExpandedParallelSeats(prev =>
+      prev.includes(seatId) ? prev.filter(id => id !== seatId) : [...prev, seatId],
+    );
   };
+
+  const jumpToProjectsForSeat = (seatId: SeatId) => {
+    setProjectFilterSeat(seatId);
+    setViewMode('projects');
+  };
+
+  const stepMilestone = (direction: -1 | 1) => {
+    setPlaying(false);
+    const currentMs = replayAt ?? end;
+    if (milestones.length > 0) {
+      const target =
+        direction < 0
+          ? [...milestones].reverse().find(m => m.timeMs < currentMs)
+          : milestones.find(m => m.timeMs > currentMs);
+      if (target) {
+        setReplayAt(target.timeMs >= end ? null : target.timeMs);
+        return;
+      }
+    }
+    const fallback =
+      direction < 0
+        ? [...stepTimes].reverse().find(t => t < currentMs)
+        : stepTimes.find(t => t > currentMs);
+    if (fallback === undefined) {
+      setReplayAt(direction < 0 ? start : null);
+    } else {
+      setReplayAt(fallback >= end ? null : fallback);
+    }
+  };
+
+  const handleViewTabKeyDown = (e: React.KeyboardEvent, tab: CanvasViewMode) => {
+    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+      e.preventDefault();
+      const next: CanvasViewMode = tab === 'panorama' ? 'projects' : 'panorama';
+      setViewMode(next);
+      viewTabRefs.current[next]?.focus();
+    }
+  };
+
+  const handleDrawerTabKeyDown = (e: React.KeyboardEvent, tab: DrawerTabMode) => {
+    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+      e.preventDefault();
+      const next: DrawerTabMode = tab === 'overview' ? 'evidence' : 'overview';
+      setDrawerTab(next);
+      drawerTabRefs.current[next]?.focus();
+    }
+  };
+
+  const handleBackdropPointerDown = (e: React.PointerEvent<HTMLDialogElement>) => {
+    const sheet = sheetRef.current;
+    if (!sheet) {
+      pressedOutsideRef.current = false;
+      return;
+    }
+    const r = sheet.getBoundingClientRect();
+    pressedOutsideRef.current =
+      e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+  };
+
+  const handleBackdropPointerUp = (e: React.PointerEvent<HTMLDialogElement>) => {
+    if (!pressedOutsideRef.current) return;
+    pressedOutsideRef.current = false;
+    const sheet = sheetRef.current;
+    if (!sheet) return;
+    const r = sheet.getBoundingClientRect();
+    const outside =
+      e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    if (outside) setSelected(null);
+  };
+
+  const activeCoverageHint = hoveredGap
+    ? gapHumanSummary(hoveredGap)
+    : inReplayGap
+      ? gapHumanSummary(activeReplayGaps[0])
+      : !isReplay && openGapCount > 0
+        ? `当前有 ${openGapCount} 处持续中的覆盖缺口；点击时间轴斜纹段可核验详情（非空闲）。`
+        : '';
+
+  const freshnessText = isReplay
+    ? '历史回放时刻来源健康不可重建'
+    : displayView?.sources.find(s => s.id === evidence?.source_instance)?.stale
+      ? '已过期'
+      : '见来源健康';
 
   const bindingSummary = notOccurredYet
     ? '回放时刻尚未产生记录'
@@ -456,88 +895,65 @@ export function App() {
           )
           .join('；')
       : primaryGap
-        ? primaryGap.isOpen
-          ? '进行中开放缺口（不绑定单一席位）'
-          : '缺口覆盖记录（不绑定单一席位）'
+        ? '全局覆盖缺口（不绑定单一席位）'
         : '无已记录绑定';
 
-  const freshnessText =
-    replayAt !== null
-      ? '历史回放时刻来源健康不可重建'
-      : view?.sources.find(s => s.id === evidence?.source_instance)?.stale
-        ? '已过期'
-        : '未确认/见来源健康';
-
-  const subjectTitle =
-    node?.label ??
-    (edge ? edgeKindLabels[edge.kind] : undefined) ??
-    (found ? (eventLabels[found.type] ?? '其他事件') : undefined) ??
-    (primaryGap ? primaryGap.badgeLabel : undefined) ??
-    futureLabel ??
-    selected ??
-    '采集缺口';
-
-  const showSizeHelper = Boolean(error && /512\s*KiB|snapshot_too_large/i.test(error));
-
-  const telemetryDisplay = selectedEventTelemetry
-    ? {
-        heading: '当前事件遥测',
-        model: selectedEventTelemetry.model ?? selectedSeatTelemetry?.model ?? null,
-        inputTokens: selectedEventTelemetry.inputTokens,
-        outputTokens: selectedEventTelemetry.outputTokens,
-        cacheReadTokens: selectedEventTelemetry.cacheReadTokens,
-        cacheHitRate: selectedEventTelemetry.cacheHitRate,
-        ttftMs: selectedEventTelemetry.ttftMs,
-        durationMs: selectedEventTelemetry.durationMs,
-        tokensPerSec: selectedEventTelemetry.tokensPerSec,
-        quotaFraction:
-          selectedEventTelemetry.quotaFraction ?? selectedSeatTelemetry?.quotaFraction ?? null,
-        sampleCount: selectedSeatTelemetry?.sampleCount ?? null,
-      }
-    : selectedSeatTelemetry
-      ? {
-          heading: `席位遥测汇总 (${selectedSeatTelemetry.seatId})`,
-          model: selectedSeatTelemetry.model,
-          inputTokens: selectedSeatTelemetry.inputTokens,
-          outputTokens: selectedSeatTelemetry.outputTokens,
-          cacheReadTokens: selectedSeatTelemetry.cacheReadTokens,
-          cacheHitRate: selectedSeatTelemetry.cacheHitRate,
-          ttftMs: selectedSeatTelemetry.ttftMs,
-          durationMs: selectedSeatTelemetry.durationMs,
-          tokensPerSec: selectedSeatTelemetry.tokensPerSec,
-          quotaFraction: selectedSeatTelemetry.quotaFraction,
-          sampleCount: selectedSeatTelemetry.sampleCount,
-        }
-      : null;
-
   return (
-    <main className="app">
-      <header>
-        <div>
-          <b>{zh.title}</b>
-          <span className="sub"> / 六席位态势</span>
+    <div className="app">
+      <header className="topbar" data-testid="cockpit-header">
+        <div className="brand">
+          <span className="brand-mark" aria-hidden="true">
+            <svg width="17" height="17" viewBox="0 0 20 20" fill="none">
+              <path
+                d="M3 13.5c2.5 0 2.5-7 5-7s2.5 7 5 7 2.5-7 4-7"
+                stroke="currentColor"
+                strokeWidth="1.8"
+                strokeLinecap="round"
+              />
+            </svg>
+          </span>
+          <span>Orca</span>
+          <span className="brand-sep" aria-hidden="true">/</span>
+          <span className="muted">{zh.title}</span>
         </div>
-        <div className="header-actions">
-          {snapshot?.mode === 'mock' && <span className="mock">{zh.mock}</span>}{' '}
-          <button type="button" onClick={() => void refresh()}>
+        <div className="top-actions">
+          {snapshot?.mode === 'mock' && <span className="demo-label">{zh.mock}</span>}
+          {serverProjectId && (
+            <span className="scope-chip">
+              <span>{projectNameMap.get(serverProjectId) ?? '当前项目范围'}</span>
+              <button
+                type="button"
+                className="scope-clear-btn"
+                onClick={() => void setServerProjectScope('')}
+              >
+                恢复全部
+              </button>
+            </span>
+          )}
+          <button
+            type="button"
+            className="top-button"
+            data-testid="cockpit-refresh"
+            onClick={() => void refresh()}
+          >
             {zh.refresh}
           </button>
         </div>
       </header>
+
       {error && (
-        <div role="alert" className="warning alert-bar">
-          <span>{error}</span>
+        <div role="alert" className="top-notice top-notice-error">
+          <span>{showSizeHelper ? '当前数据体积超出单次快照上限，请按项目范围加载。' : '数据读取失败，请检查 Orca 连接后重试。'}</span>
           {showSizeHelper && (
             <div className="scope-actions">
-              <span>缩小服务端项目范围：</span>
               {knownProjects.map(pid => (
                 <button
                   type="button"
                   key={pid}
-                  className="page-btn"
+                  className="subtle-btn"
                   onClick={() => void setServerProjectScope(pid)}
                 >
-                  仅加载项目 {pid}
+                  {projectNameMap.get(pid) ?? '未命名项目'}
                 </button>
               ))}
               <form
@@ -550,629 +966,676 @@ export function App() {
               >
                 <input
                   className="scope-input"
-                  aria-label="服务端项目范围"
-                  placeholder="输入项目 ID"
+                  aria-label="指定项目范围"
+                  placeholder="输入项目标识"
                   value={manualProjectId}
                   onChange={e => setManualProjectId(e.target.value)}
                 />
-                <button type="submit" className="page-btn">
-                  按项目加载
+                <button type="submit" className="subtle-btn">
+                  加载
                 </button>
               </form>
             </div>
           )}
         </div>
       )}
+
       {resetNotice && (
-        <div role="status" className="reset-notice-banner">
+        <div role="status" className="top-notice top-notice-muted">
           <span>{resetNotice}</span>
-          <button type="button" className="banner-dismiss" onClick={dismissResetNotice}>
+          <button type="button" className="subtle-btn" onClick={dismissResetNotice}>
             知道了
           </button>
         </div>
       )}
-      <div className="layout">
-        <aside className="rail">
-          <h2>团队席位</h2>
-          {view?.seats.map(s => {
-            const t = seatTelemetryMap.get(s.id);
-            const seatProjects = seatProjectsMap.get(s.id) ?? [];
-            const hasTelemetryLine = Boolean(
-              t &&
-                (t.model ||
-                  t.inputTokens !== null ||
-                  t.outputTokens !== null ||
-                  t.cacheHitRate !== null ||
-                  t.ttftMs !== null ||
-                  t.tokensPerSec !== null),
-            );
-            return (
-              <button
-                type="button"
-                className="seat"
-                key={s.id}
-                onClick={() => setSelected(view.nodes.find(n => n.seat === s.id)?.id ?? null)}
-              >
-                <span className="seat-top">
-                  <strong>{s.id}</strong>
-                  <small>{labels[s.state]}</small>
-                </span>
-                <span>
-                  {s.role} · {s.sessions ?? '未知'} 会话
-                </span>
-                <span>
-                  {s.needs_you !== null && s.needs_you > 0 && <em>需要你 {s.needs_you}</em>}{' '}
-                  {s.qa_applicable && <i>QA {s.qa_round ?? '?'}/2</i>}
-                </span>
-                <span className="usage">
-                  <span className="ring" />{' '}
-                  {t?.totalTokens !== null && t?.totalTokens !== undefined
-                    ? `${t.totalTokens.toLocaleString()} tokens`
-                    : '用量 —'}{' '}
-                  · 额度 {formatQuotaFraction(t?.quotaFraction ?? s.quota_fraction, 'short')}
-                </span>
-                {hasTelemetryLine && t && (
-                  <span className="seat-telemetry">
-                    {t.model && <span className="telemetry-model">{t.model}</span>}
-                    {(t.inputTokens !== null || t.outputTokens !== null) && (
-                      <span>
-                        in {formatCompactTokens(t.inputTokens)} / out{' '}
-                        {formatCompactTokens(t.outputTokens)}
-                      </span>
-                    )}
-                    {t.cacheHitRate !== null && <span>缓存 {formatRatePct(t.cacheHitRate)}</span>}
-                    {t.ttftMs !== null && <span>TTFT {formatMs(t.ttftMs)}</span>}
-                    {t.tokensPerSec !== null && <span>{formatTps(t.tokensPerSec)}</span>}
-                  </span>
+
+      <main className="main">
+        <div className="intro">
+          <div>
+            <p className="eyebrow">TEAM OVERVIEW · 六席位协作</p>
+            <h1>团队此刻在推进什么</h1>
+            <p className="intro-sub">
+              {inReplayGap
+                ? '以下为缺口前的最后已知记录；该时段覆盖不完整，状态暂不判断。'
+                : '并行任务、待你决定的事，以及刚刚发生的交接。'}
+            </p>
+          </div>
+          <div className="intro-right" data-testid="cockpit-live-indicator">
+            <span className={`live-dot${inReplayGap ? ' is-gap' : isReplay ? ' is-replay' : ''}`} aria-hidden="true" />
+            <b>{inReplayGap ? '回放 · 覆盖不足' : isReplay ? '历史回放' : '实时视角'}</b>
+            <br />
+            <span className="clock-time">{formatClockTime(atIso) || '等待同步'}</span>
+          </div>
+        </div>
+
+        <section className="overview" aria-label="团队摘要" data-testid="overview-metrics">
+          <div className="metric" data-testid="metric-active">
+            <div className="metric-icon tone-purple" aria-hidden="true">↗</div>
+            <div className="metric-text">
+              <div className="metric-title">正在推进</div>
+              <div className="metric-value">
+                {inReplayGap ? (
+                  <>
+                    暂不判断 <span>采集覆盖不完整</span>
+                  </>
+                ) : activeMembersCount > 0 ? (
+                  <>
+                    {activeMembersCount} 位成员{' '}
+                    <span>{allProjects.length > 0 ? `跨 ${allProjects.length} 个项目` : '实时观测中'}</span>
+                  </>
+                ) : (
+                  <>
+                    0 位活跃 <span>暂无进行中任务</span>
+                  </>
                 )}
-                {seatProjects.length > 1 && (
-                  <span className="seat-projects">跨项目: {seatProjects.join(', ')}</span>
-                )}
-              </button>
-            );
-          })}
-        </aside>
-        <section className="graph">
-          <div className="section-head">
-            <h2>{replayAt === null ? '实时拓扑' : '历史拓扑'}</h2>
-            <span>
-              ━ 依赖　<span className="mint">━ 消息</span>　<span className="gold">┄ 推断</span>
-            </span>
-          </div>
-          <div className="filters">
-            <input
-              aria-label="搜索"
-              placeholder="搜索节点或 ID"
-              value={query}
-              onChange={e => setQuery(e.target.value)}
-            />
-            <select
-              aria-label="项目筛选"
-              value={projectId}
-              onChange={e => setProjectId(e.target.value)}
-            >
-              <option value="">全部项目</option>
-              {projects.map(p => (
-                <option key={p}>{p}</option>
-              ))}
-            </select>
-            <select aria-label="状态筛选" value={state} onChange={e => setState(e.target.value)}>
-              <option value="">全部状态</option>
-              {Object.entries(labels).map(([k, v]) => (
-                <option key={k} value={k}>
-                  {v}
-                </option>
-              ))}
-            </select>
-            <select
-              aria-label="置信度筛选"
-              value={confidence}
-              onChange={e => setConfidence(e.target.value)}
-            >
-              <option value="">全部置信度</option>
-              <option value="exact">精确</option>
-              <option value="inferred">推断</option>
-              <option value="unknown">未知</option>
-            </select>
-            <label>
-              <input
-                type="checkbox"
-                checked={showInferred}
-                onChange={e => setShowInferred(e.target.checked)}
-              />
-              显示推断边
-            </label>
-            <button type="button" onClick={() => setFocusUnlinked(!focusUnlinked)}>
-              未关联 {view?.unlinked?.length ?? 0}
-            </button>
-            {serverProjectId && (
-              <span className="scope-chip">
-                服务端范围: {serverProjectId}
-                <button
-                  type="button"
-                  className="link-jump"
-                  onClick={() => void setServerProjectScope('')}
-                >
-                  恢复全局
-                </button>
-              </span>
-            )}
-          </div>
-          <div className="filters">
-            {projects.map(p => (
-              <button
-                type="button"
-                key={p}
-                onClick={() =>
-                  setCollapsed(v => (v.includes(p) ? v.filter(x => x !== p) : [...v, p]))
-                }
-              >
-                {collapsed.includes(p) ? '展开' : '折叠'}项目 {p}
-              </button>
-            ))}
-          </div>
-          {focusUnlinked && (
-            <div className="unlinked">
-              <b>未关联（不猜测席位）</b>
-              {view?.unlinked?.length ? (
-                view.unlinked.map((x, idx) => (
-                  <button
-                    type="button"
-                    key={`${x.event_id}-${idx}`}
-                    onClick={() => setSelected(x.event_id)}
-                  >
-                    {x.event_id.slice(0, 24)} · {x.reason}
-                  </button>
-                ))
-              ) : (
-                <span> 暂无</span>
-              )}
+              </div>
             </div>
-          )}
-          <div className="flow">
-            <ReactFlow
-              nodes={nodes}
-              edges={edges}
-              fitView
-              onNodeClick={(_, n) => setSelected(n.id)}
-              onEdgeClick={(_, e) => setSelected(e.id)}
-              nodesDraggable={false}
-            >
-              <Background />
-              <Controls />
-            </ReactFlow>
           </div>
+
+          <button
+            type="button"
+            className="metric metric-interactive"
+            data-testid="metric-needs-you"
+            disabled={inReplayGap || attentionItems.length === 0}
+            onClick={() => {
+              if (attentionItems[0]) setSelected(attentionItems[0].selectId);
+            }}
+          >
+            <div className="metric-icon tone-amber" aria-hidden="true">◇</div>
+            <div className="metric-text">
+              <div className="metric-title">需要你</div>
+              <div className="metric-value">
+                {inReplayGap ? (
+                  <>
+                    暂不判断 <span>覆盖不足</span>
+                  </>
+                ) : attentionItems.length > 0 ? (
+                  <>
+                    {attentionItems.length} 项待处理 <span>等待确认或解阻</span>
+                  </>
+                ) : (
+                  <>
+                    0 项待定 <span>无需人工介入</span>
+                  </>
+                )}
+              </div>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            className="metric metric-interactive"
+            data-testid="metric-handoff"
+            disabled={inReplayGap || !latestHandoff}
+            onClick={() => {
+              if (latestHandoff) setSelected(latestHandoff.selectId);
+            }}
+          >
+            <div className="metric-icon tone-green" aria-hidden="true">⇄</div>
+            <div className="metric-text">
+              <div className="metric-title">最近一次交接</div>
+              <div className="metric-value">
+                {inReplayGap ? (
+                  <>
+                    暂不判断 <span>覆盖不足</span>
+                  </>
+                ) : latestHandoff ? (
+                  <>
+                    {latestHandoff.fromLabel} → {latestHandoff.toLabel}{' '}
+                    {latestHandoff.timeLabel && <span>{latestHandoff.timeLabel}</span>}
+                  </>
+                ) : (
+                  <>
+                    暂无交接 <span>当前观测窗口</span>
+                  </>
+                )}
+              </div>
+            </div>
+          </button>
         </section>
-        <aside className="inspector">
-          <h2>{zh.inspector}</h2>
-          {activeGaps.length > 0 && secondaryActiveGaps.length > 0 && (
-            <div className="active-gap-banner" role="status">
-              <b>
-                {secondaryActiveGaps.some(g => g.isOpen)
-                  ? '当前时刻处于进行中开放缺口，数据持续缺失'
-                  : '当前时刻处于采集缺口，状态可能不完整'}
-              </b>
-              {secondaryActiveGaps.map(g => (
-                <div className="active-gap-item" key={g.event.event_id}>
-                  <span>
-                    {g.badgeLabel} · {g.fromIso.slice(11, 19)}–{g.toIso.slice(11, 19)}（
-                    {formatDuration(g.durationMs)}）
-                  </span>
-                  <button
-                    type="button"
-                    className="link-jump"
-                    onClick={() => setSelected(g.event.event_id)}
-                  >
-                    定位此缺口证据
-                  </button>
-                </div>
-              ))}
+
+        <div className="content-grid">
+          <section className="surface" aria-labelledby="canvas-title">
+            <div className="canvas-head">
+              <div className="canvas-title" id="canvas-title">
+                <span>{viewMode === 'panorama' ? '协作全景' : '按项目推进'}</span>
+                <small>
+                  {viewMode === 'panorama'
+                    ? '6 个角色 · 按协作关系组织'
+                    : `${filteredProjects.length} 个项目 · 任务与参与角色`}
+                </small>
+              </div>
+              <div className="segmented" role="tablist" aria-label="切换视图">
+                <button
+                  ref={el => {
+                    viewTabRefs.current.panorama = el;
+                  }}
+                  type="button"
+                  role="tab"
+                  data-testid="view-tab-panorama"
+                  aria-selected={viewMode === 'panorama'}
+                  tabIndex={viewMode === 'panorama' ? 0 : -1}
+                  onClick={() => setViewMode('panorama')}
+                  onKeyDown={e => handleViewTabKeyDown(e, 'panorama')}
+                >
+                  协作全景
+                </button>
+                <button
+                  ref={el => {
+                    viewTabRefs.current.projects = el;
+                  }}
+                  type="button"
+                  role="tab"
+                  data-testid="view-tab-projects"
+                  aria-selected={viewMode === 'projects'}
+                  tabIndex={viewMode === 'projects' ? 0 : -1}
+                  onClick={() => setViewMode('projects')}
+                  onKeyDown={e => handleViewTabKeyDown(e, 'projects')}
+                >
+                  按项目推进
+                </button>
+              </div>
             </div>
-          )}
-          {!hasSubject || !chain ? (
-            <p>{zh.empty}</p>
-          ) : (
-            <>
-              <h3>{subjectTitle}</h3>
-              {notOccurredYet && (
-                <div className="future-callout" role="status">
-                  <b>所选对象在当前回放时刻尚未产生记录</b>
-                  <p>
-                    {futureObservedAt
-                      ? `首次记录观测于 ${futureObservedAt}，晚于当前回放时刻 ${atIso}。`
-                      : `截至回放时刻 ${atIso} 尚未观测到该对象记录。`}
-                  </p>
-                </div>
-              )}
-              {primaryGap && (
-                <div className="gap-callout" role="status">
-                  <b>
-                    {primaryGap.isOpen
-                      ? '进行中开放缺口 · 数据持续缺失（非空闲）'
-                      : activeGaps.some(g => g.event.event_id === primaryGap.event.event_id)
-                        ? '当前时刻处于采集缺口，状态可能不完整'
-                        : '数据缺失 / 采集或保留缺口'}
-                  </b>
-                  <p>{primaryGap.detailLabel}</p>
-                </div>
-              )}
-              <dl className="inspector-dl">
-                <dt>状态</dt>
-                <dd>
-                  {notOccurredYet
-                    ? '尚未产生记录（晚于当前回放时刻）'
-                    : selectedSeat
-                      ? labels[selectedSeat.state]
-                      : primaryGap
-                        ? primaryGap.isOpen
-                          ? '开放态数据缺失（非空闲）'
-                          : '数据缺失（非空闲）'
-                        : formatPayloadValue(evidence?.payload_redacted.state)}
-                </dd>
-                <dt>置信度</dt>
-                <dd>{notOccurredYet ? 'unknown' : (evidence?.confidence ?? edge?.confidence ?? 'unknown')}</dd>
-                <dt>证据类型</dt>
-                <dd>{evidence?.evidence_type ?? '—'}</dd>
-                <dt>事件序号</dt>
-                <dd>
-                  {evidence
-                    ? `事件 #${evidence.event_id} · seq ${evidence.seq ?? '未分配'} (${eventLabels[evidence.type] ?? evidence.type})`
-                    : '无直接事件'}
-                </dd>
-                <dt>来源</dt>
-                <dd>{evidence?.source ?? '—'}</dd>
-                <dt>来源实例</dt>
-                <dd>
-                  {evidence
-                    ? `${evidence.source_instance} · 版本 ${evidence.source_version ?? '未标记'}`
-                    : '—'}
-                </dd>
-                <dt>来源时间</dt>
-                <dd>{evidence?.source_time ?? '—'}</dd>
-                <dt>观测时间</dt>
-                <dd>{evidence?.observed_at ?? '—'}</dd>
-                <dt>来源键</dt>
-                <dd>{evidence?.source_key ?? '—'}</dd>
-                <dt>新鲜度</dt>
-                <dd>{freshnessText}</dd>
-                <dt>QA 轮次</dt>
-                <dd>
-                  {selectedSeat?.qa_applicable ? `${selectedSeat.qa_round ?? '?'}/2` : '不适用/—'}
-                </dd>
-                <dt>用量</dt>
-                <dd>
-                  {inspectorUsageTokens !== null ? inspectorUsageTokens.toLocaleString() : '—'}
-                </dd>
-                {selectedSeat && (
-                  <>
-                    <dt>额度</dt>
-                    <dd>
-                      {formatQuotaFraction(
-                        selectedSeatTelemetry?.quotaFraction ?? selectedSeat.quota_fraction,
-                        'full',
-                      )}
-                    </dd>
-                  </>
-                )}
-                {primaryGap && (
-                  <>
-                    <dt>缺口区间</dt>
-                    <dd>
-                      {primaryGap.fromIso} →{' '}
-                      {primaryGap.isOpen ? `${primaryGap.toIso}（持续中）` : primaryGap.toIso}（
-                      {formatDuration(primaryGap.durationMs)}）
-                    </dd>
-                    <dt>缺口原因</dt>
-                    <dd>
-                      {primaryGap.badgeLabel}
-                      {primaryGap.seqRange ? ` · ${primaryGap.seqRange}` : ''}
-                    </dd>
-                  </>
-                )}
-                <dt>关联证据</dt>
-                <dd>{bindingSummary}</dd>
-              </dl>
 
-              {telemetryDisplay && (
-                <section className="telemetry-panel" aria-label={zh.telemetry}>
-                  <h3>{zh.telemetry}</h3>
-                  <p className="chain-subtitle">
-                    {telemetryDisplay.heading}
-                    {telemetryDisplay.sampleCount !== null && telemetryDisplay.sampleCount > 0
-                      ? ` · ${telemetryDisplay.sampleCount} 条遥测记录`
-                      : ''}
-                  </p>
-                  <dl className="telemetry-grid">
-                    <dt>模型</dt>
-                    <dd>{telemetryDisplay.model ?? '—'}</dd>
-                    <dt>输入 tokens</dt>
-                    <dd>
-                      {telemetryDisplay.inputTokens !== null
-                        ? telemetryDisplay.inputTokens.toLocaleString()
-                        : '—'}
-                    </dd>
-                    <dt>输出 tokens</dt>
-                    <dd>
-                      {telemetryDisplay.outputTokens !== null
-                        ? telemetryDisplay.outputTokens.toLocaleString()
-                        : '—'}
-                    </dd>
-                    <dt>缓存读取</dt>
-                    <dd>
-                      {telemetryDisplay.cacheReadTokens !== null
-                        ? telemetryDisplay.cacheReadTokens.toLocaleString()
-                        : '—'}
-                    </dd>
-                    <dt>缓存命中率</dt>
-                    <dd>{formatRatePct(telemetryDisplay.cacheHitRate)}</dd>
-                    <dt>首字延迟</dt>
-                    <dd>{formatMs(telemetryDisplay.ttftMs)}</dd>
-                    <dt>耗时</dt>
-                    <dd>{formatMs(telemetryDisplay.durationMs)}</dd>
-                    <dt>吞吐速率</dt>
-                    <dd>{formatTps(telemetryDisplay.tokensPerSec)}</dd>
-                    <dt>额度占比</dt>
-                    <dd>{formatQuotaFraction(telemetryDisplay.quotaFraction, 'full')}</dd>
-                  </dl>
-                </section>
-              )}
+            <div className="canvas-body" ref={canvasBodyRef}>
+              {viewMode === 'panorama' ? (
+                <div className="canvas-view-fill" data-testid="panorama-canvas">
+                  <div className="stage-grid">
+                    {SEAT_STAGE_GROUPS.map(group => (
+                      <div
+                        key={group.stage}
+                        className="stage"
+                        data-testid={`panorama-stage-${group.stage}`}
+                      >
+                        <div className="stage-label">
+                          <b>{group.code}</b> {group.title}
+                        </div>
+                        <div className="stack">
+                          {group.seats.map(seatId => {
+                            const r = roleById.get(seatId);
+                            if (!r) return null;
+                            const isExpanded = expandedParallelSeats.includes(r.id);
+                            const isHighlighted = hasHighlight && connectedPath.activeSeatIds.has(r.id);
+                            const isDimmed = hasHighlight && !connectedPath.activeSeatIds.has(r.id);
 
-              <section className="evidence-chain" aria-label="关联证据链">
-                <h3>关联证据链</h3>
-                <p className="chain-subtitle">来源 → 绑定 → 置信度 → 冲突原因</p>
-                <ol className="chain-list">
-                  <li className="chain-step chain-source">
-                    <div className="chain-head">
-                      <span>1. 来源</span>
-                      <small>{chain.sourceStage.evidenceTypeLabel}</small>
-                    </div>
-                    <p>{chain.sourceStage.summary}</p>
-                    <p className="chain-meta">
-                      {chain.sourceStage.eventMeta} · {chain.sourceStage.versionLabel}
-                    </p>
-                    <p className="chain-meta">{chain.sourceStage.healthLabel}</p>
-                  </li>
-
-                  <li className="chain-step chain-binding">
-                    <div className="chain-head">
-                      <span>2. 绑定</span>
-                      <small>{chain.bindingStage.summaryText}</small>
-                    </div>
-                    <p>{chain.bindingStage.seatPath}</p>
-                    {chain.bindingStage.entityTags.length > 0 && (
-                      <div className="tag-row">
-                        {chain.bindingStage.entityTags.map(tag => (
-                          <span className="entity-tag" key={tag}>
-                            {tag}
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                    {chain.bindingStage.relatedLinks.length > 0 && (
-                      <ul className="link-list">
-                        {chain.bindingStage.relatedLinks.map(item => (
-                          <li
-                            key={item.link.link_id}
-                            className={`link-item${item.rejectedIdentity ? ' link-rejected' : ''}${!item.activeAtReplay ? ' link-inactive' : ''}`}
-                          >
-                            <div className="link-route">
-                              {item.link.from_type}:{item.link.from_id} → {item.link.to_type}:
-                              {item.link.to_id}
-                            </div>
-                            <div className="link-meta">
-                              <span>{item.relationLabel}</span>
-                              <span>{item.confidenceLabel}</span>
-                              {item.rejectedIdentity && <span>已排除（共享凭据）</span>}
-                              {!item.activeAtReplay && <span>回放时刻未生效/已失效</span>}
-                            </div>
-                            <div className="link-meta">
-                              <span>
-                                有效期: {item.link.valid_from} ~ {item.link.valid_to ?? '当前'}
-                              </span>
-                              {item.link.evidence_ref && (
+                            return (
+                              <article
+                                key={r.id}
+                                ref={el => {
+                                  if (el) cardRefs.current.set(r.id, el);
+                                  else cardRefs.current.delete(r.id);
+                                }}
+                                data-testid={`role-card-${r.id}`}
+                                data-node={r.id}
+                                className={`role-card${isHighlighted ? ' is-highlighted' : ''}${isDimmed ? ' is-dimmed' : ''}`}
+                                onMouseEnter={() => setHoveredSeat(r.id)}
+                                onMouseLeave={() => setHoveredSeat(prev => (prev === r.id ? null : prev))}
+                                onFocus={() => setHoveredSeat(r.id)}
+                                onBlur={e => {
+                                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                                    setHoveredSeat(prev => (prev === r.id ? null : prev));
+                                  }
+                                }}
+                              >
                                 <button
                                   type="button"
-                                  className="link-jump"
-                                  onClick={() => setSelected(item.link.evidence_ref!)}
+                                  className="role-head"
+                                  data-testid={`role-open-${r.id}`}
+                                  aria-label={`查看 ${r.meta.roleName} 的详情`}
+                                  onClick={() => setSelected(r.selectId)}
                                 >
-                                  证据 #{item.link.evidence_ref}
+                                  <Avatar mark={r.meta.mark} tone={r.meta.tone} />
+                                  <span className="role-ident">
+                                    <span className="role-name">{r.meta.roleName}</span>
+                                    <span className="role-sub">{r.id}</span>
+                                  </span>
+                                  <span className={`status ${r.statusTone}`}>
+                                    <i aria-hidden="true" />
+                                    {r.statusLabel}
+                                  </span>
                                 </button>
-                              )}
-                            </div>
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-                  </li>
 
-                  <li
-                    className={`chain-step chain-confidence${chain.confidenceStage.isUncertain ? ' is-uncertain' : ' is-exact'}`}
+                                <button
+                                  type="button"
+                                  className="task-link"
+                                  data-testid={`role-task-${r.id}`}
+                                  onClick={() => setSelected(r.selectId)}
+                                >
+                                  {r.taskTitle}
+                                </button>
+
+                                {r.projectLabel && (
+                                  <div className="project-name">{r.projectLabel}</div>
+                                )}
+
+                                <div className="role-foot">
+                                  <span className="role-telemetry">
+                                    {r.telemetryText ?? ''}
+                                  </span>
+                                  <span className="role-tags">
+                                    {r.parallelCount > 1 && (
+                                      <button
+                                        type="button"
+                                        className="tag-button"
+                                        data-testid={`parallel-badge-${r.id}`}
+                                        aria-expanded={isExpanded}
+                                        onClick={() => toggleParallelExpand(r.id)}
+                                      >
+                                        并行 {r.parallelCount} 项
+                                      </button>
+                                    )}
+                                    {r.tagLabel && (
+                                      <span
+                                        className={`tag ${r.tagTone === 'review' ? 'purple' : r.tagTone === 'neutral' ? 'neutral' : ''}`}
+                                      >
+                                        {r.tagLabel}
+                                      </span>
+                                    )}
+                                  </span>
+                                </div>
+
+                                {isExpanded && r.parallelCount > 1 && (
+                                  <div
+                                    className="parallel-drawer"
+                                    data-testid={`parallel-list-${r.id}`}
+                                  >
+                                    {r.parallelItems.length > 0 ? (
+                                      <ul className="parallel-items">
+                                        {r.parallelItems.map(item => (
+                                          <li key={item.key}>
+                                            <button
+                                              type="button"
+                                              className="parallel-item-btn"
+                                              onClick={() => setSelected(item.selectId)}
+                                            >
+                                              <span>{item.taskTitle}</span>
+                                              <small>
+                                                {item.projectName} · {item.stateLabel}
+                                              </small>
+                                            </button>
+                                          </li>
+                                        ))}
+                                      </ul>
+                                    ) : (
+                                      <p className="parallel-empty">当前观测到多个并行上下文</p>
+                                    )}
+                                    <button
+                                      type="button"
+                                      className="text-action parallel-jump-btn"
+                                      data-testid={`parallel-jump-${r.id}`}
+                                      onClick={() => jumpToProjectsForSeat(r.id)}
+                                    >
+                                      按项目查看 →
+                                    </button>
+                                  </div>
+                                )}
+                              </article>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  <svg
+                    className="graph-lines"
+                    data-testid="panorama-connectors"
+                    aria-label="角色间协作连线"
                   >
-                    <div className="chain-head">
-                      <span>3. 置信度</span>
-                      <small>{chain.confidenceStage.badgeLabel}</small>
-                    </div>
-                    <p>{chain.confidenceStage.basisText}</p>
-                  </li>
+                    {measuredPaths.map(({ connector, d, pulseX, pulseY }) => {
+                      const isActive =
+                        hasHighlight && connectedPath.activeConnectorIds.has(connector.id);
+                      const isDimmed =
+                        hasHighlight && !connectedPath.activeConnectorIds.has(connector.id);
+                      return (
+                        <g key={connector.id}>
+                          <path
+                            d={d}
+                            className={`link-visible ${connector.kind}${isActive ? ' is-highlighted' : ''}${isDimmed ? ' is-dimmed' : ''}`}
+                          />
+                          {connector.kind === 'message' && !isReplay && !isDimmed && (
+                            <circle cx={pulseX} cy={pulseY} r="2.5" className="link-pulse" />
+                          )}
+                          <path
+                            d={d}
+                            className="hit"
+                            data-testid={`connector-${connector.id}`}
+                            role="button"
+                            tabIndex={0}
+                            aria-label={`查看协作连线：${connector.title}${connector.kind === 'inferred' ? '（推断关联）' : ''}`}
+                            onMouseEnter={() => setHoveredConnectorId(connector.id)}
+                            onMouseLeave={() =>
+                              setHoveredConnectorId(prev =>
+                                prev === connector.id ? null : prev,
+                              )
+                            }
+                            onFocus={() => setHoveredConnectorId(connector.id)}
+                            onBlur={() =>
+                              setHoveredConnectorId(prev =>
+                                prev === connector.id ? null : prev,
+                              )
+                            }
+                            onClick={() => setSelected(connector.selectId)}
+                            onKeyDown={e => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                setSelected(connector.selectId);
+                              }
+                            }}
+                          />
+                        </g>
+                      );
+                    })}
+                  </svg>
 
-                  <li className={`chain-step chain-conflict sev-${chain.conflictStage.severity}`}>
-                    <div className="chain-head">
-                      <span>4. 冲突与未关联原因</span>
-                      <small>{chain.conflictStage.headline}</small>
+                  <div className="link-legend">
+                    <span>
+                      <i className="legend-line" aria-hidden="true" />
+                      确定依赖
+                    </span>
+                    <span>
+                      <i className="legend-line msg" aria-hidden="true" />
+                      已观测交接
+                    </span>
+                    <span>
+                      <i className="legend-line inf" aria-hidden="true" />
+                      推断关联
+                    </span>
+                    <label className="legend-toggle">
+                      <input
+                        type="checkbox"
+                        checked={showInferred}
+                        onChange={e => setShowInferred(e.target.checked)}
+                      />
+                      显示推断连线
+                    </label>
+                  </div>
+                </div>
+              ) : (
+                <div className="canvas-view-fill" data-testid="projects-canvas">
+                  {projectFilterSeat && (
+                    <div className="project-filter-bar">
+                      <span>
+                        已筛选包含「{getSeatMeta(projectFilterSeat).roleName}」的项目
+                      </span>
+                      <button
+                        type="button"
+                        className="subtle-btn"
+                        data-testid="project-filter-clear"
+                        onClick={() => setProjectFilterSeat(null)}
+                      >
+                        查看全部项目
+                      </button>
                     </div>
-                    <ul className="reason-list">
-                      {chain.conflictStage.reasons.map((reason, idx) => (
-                        <li key={idx}>{reason}</li>
+                  )}
+
+                  {filteredProjects.length > 0 ? (
+                    <div className="project-grid">
+                      {filteredProjects.map(proj => (
+                        <article
+                          key={proj.key}
+                          className="project-card"
+                          data-testid={`project-card-${proj.key}`}
+                        >
+                          <div className="project-header">
+                            <span className="project-dot" aria-hidden="true" />
+                            <span className="project-title">{proj.projectName}</span>
+                          </div>
+                          <p className="project-sub">{proj.subtitle}</p>
+                          <div className="project-members">
+                            {proj.members.map(member => (
+                              <div className="project-work" key={`${proj.key}-${member.seatId}`}>
+                                <Avatar
+                                  mark={member.meta.mark}
+                                  tone={member.meta.tone}
+                                  size="sm"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => setSelected(member.selectId)}
+                                >
+                                  <span>{member.taskTitle}</span>
+                                  <small>
+                                    {member.meta.roleName} · {member.stateLabel}
+                                  </small>
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                          <div className="project-footer">{proj.footerText}</div>
+                        </article>
                       ))}
-                    </ul>
-                    {chain.conflictStage.rejectedCredentialNote && (
-                      <p className="chain-meta">{chain.conflictStage.rejectedCredentialNote}</p>
-                    )}
-                  </li>
-                </ol>
-              </section>
+                    </div>
+                  ) : (
+                    <div className="empty-canvas-state">
+                      <p>当前筛选下暂无可观测项目记录。</p>
+                      {projectFilterSeat && (
+                        <button
+                          type="button"
+                          className="subtle-btn"
+                          onClick={() => setProjectFilterSeat(null)}
+                        >
+                          查看全部项目
+                        </button>
+                      )}
+                    </div>
+                  )}
 
-              <h3>实体标识（entity_json）</h3>
-              {entityItems.length > 0 ? (
-                <dl className="payload-grid">
-                  {entityItems.map(item => (
-                    <React.Fragment key={item.key}>
-                      <dt>{item.key}</dt>
-                      <dd>{item.value}</dd>
-                    </React.Fragment>
-                  ))}
-                </dl>
+                  <div className="link-legend">
+                    <span>同一角色可并行参与多个项目；未命名项目按独立标识区分，不按名称合并。</span>
+                  </div>
+                </div>
+              )}
+            </div>
+          </section>
+
+          <aside className="aside" aria-label="关键提醒与交接">
+            <section className="surface aside-card" data-testid="aside-needs-you">
+              <div className="aside-top">
+                <span className="aside-title">需要你</span>
+                {!inReplayGap && attentionItems.length > 0 && (
+                  <span className="pill">{attentionItems.length} 项待处理</span>
+                )}
+              </div>
+              {inReplayGap ? (
+                <p className="body-sub aside-empty">该时段覆盖不完整，待办状态暂不判断。</p>
+              ) : attentionItems.length === 0 ? (
+                <p className="body-sub aside-empty">当前没有待你决定或明确阻塞的事项。</p>
               ) : (
-                <p className="hint">{evidence ? '无实体标识' : '—'}</p>
-              )}
-
-              <h3>已验证 handoff 字段</h3>
-              {payloadItems.length > 0 ? (
-                <dl className="payload-grid payload-scroll">
-                  {payloadItems.map(item => (
-                    <React.Fragment key={item.key}>
-                      <dt>{item.key}</dt>
-                      <dd>{item.value}</dd>
-                    </React.Fragment>
+                <div className="attention-list">
+                  {attentionItems.slice(0, 2).map(item => (
+                    <div className="attention-item" key={item.id}>
+                      <div className="decision-name">{item.title}</div>
+                      <p className="body-sub">{item.summary}</p>
+                      <div className="action-row">
+                        <button
+                          type="button"
+                          className="text-action"
+                          onClick={() => setSelected(item.selectId)}
+                        >
+                          查看待办 →
+                        </button>
+                        <span className="quiet-label">
+                          {item.meta.roleName}
+                          {item.timeLabel ? ` · ${item.timeLabel}` : ''}
+                        </span>
+                      </div>
+                    </div>
                   ))}
-                </dl>
+                </div>
+              )}
+            </section>
+
+            <section className="surface aside-card handoff" data-testid="aside-recent-handoffs">
+              <div className="aside-top">
+                <span className="aside-title">最近交接</span>
+                {!inReplayGap && latestHandoff?.timeLabel && (
+                  <span className="quiet-label">{latestHandoff.timeLabel}</span>
+                )}
+              </div>
+              {inReplayGap ? (
+                <p className="body-sub aside-empty">这一时段覆盖不足，暂不判断最新交接。</p>
+              ) : recentHandoffs.length === 0 ? (
+                <p className="body-sub aside-empty">当前观测窗口内尚无已记录的交接。</p>
               ) : (
-                <p className="hint">{evidence ? '无载荷字段' : '—'}</p>
+                <div className="handoff-list">
+                  {recentHandoffs.slice(0, 2).map(item => {
+                    const fromMeta = item.fromSeat ? getSeatMeta(item.fromSeat) : null;
+                    const toMeta = item.toSeat ? getSeatMeta(item.toSeat) : null;
+                    return (
+                      <div className="handoff-entry" key={item.id}>
+                        <div className="handoff-person">
+                          {fromMeta && <Avatar mark={fromMeta.mark} tone={fromMeta.tone} size="sm" />}
+                          {fromMeta && toMeta && fromMeta.id !== toMeta.id && (
+                            <span className="arrow" aria-hidden="true">→</span>
+                          )}
+                          {toMeta && (!fromMeta || toMeta.id !== fromMeta.id) && (
+                            <Avatar mark={toMeta.mark} tone={toMeta.tone} size="sm" />
+                          )}
+                          <span className="handoff-route">
+                            {fromMeta && toMeta && fromMeta.id !== toMeta.id
+                              ? `${item.fromLabel} → ${item.toLabel}`
+                              : item.toLabel}
+                          </span>
+                        </div>
+                        <p className="handoff-content">{item.title}</p>
+                        {item.summary && <p className="handoff-sub">{item.summary}</p>}
+                        <div className="handoff-foot">
+                          <span className="quiet-label">{item.timeLabel}</span>
+                          <button
+                            type="button"
+                            className="text-action"
+                            onClick={() => setSelected(item.selectId)}
+                          >
+                            查看交接 →
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
               )}
 
-              {edge?.kind === 'inferred' && (
-                <p className="warning">此关系为推断，并非确定因果。</p>
-              )}
-            </>
-          )}
-          <h3>来源健康（当前）</h3>
-          {replayAt !== null && (
-            <p className="hint">注：以下为当前实时来源健康，不作为历史回放时刻的事实证明。</p>
-          )}
-          {snapshot?.sources.map(s => (
-            <p key={s.id} className="source-health-line">
-              {s.id}：{s.message}
-              {s.stale ? ' · 已过期' : ''}
-            </p>
-          ))}
-        </aside>
-      </div>
-      <section className="timeline">
-        <div className="section-head">
-          <h2>事件与覆盖</h2>
-          <span>按观测时间回放；截断窗口与缺口内不保证完整</span>
+              <div className="side-metrics">
+                <div>
+                  <strong>{allProjects.length}</strong> <span>个项目可观测</span>
+                </div>
+                {unlinkedCount > 0 && displayView?.unlinked?.[0] && (
+                  <button
+                    type="button"
+                    className="quiet-link"
+                    onClick={() => {
+                      setDrawerTab('evidence');
+                      setSelected(displayView.unlinked![0].event_id);
+                    }}
+                  >
+                    未归属记录 {unlinkedCount} 条
+                  </button>
+                )}
+              </div>
+            </section>
+          </aside>
         </div>
-        <div className="pagination-bar" aria-label="分页与事件窗口">
-          <span className="page-status">
-            已加载 {ordered.length} 条事件
-            {seqBounds.minSeq !== null && seqBounds.maxSeq !== null
-              ? ` · seq ${seqBounds.minSeq}..${seqBounds.maxSeq}`
-              : ''}
-            {projectId ? ` · 项目筛选显示 ${filteredOrderedEvents.length} 条` : ''}
-            {unloadedSeqGapEvents.length > 0 ? ` · 待补齐断层 ${unloadedSeqGapEvents.length} 处` : ''}
-            {openGapCount > 0 ? ` · 进行中缺口 ${openGapCount} 处` : ''}
-          </span>
-          <div className="page-actions">
-            {filteredOrderedEvents.length > EVENT_WINDOW_LIMIT && (
+
+        <section
+          className="surface timeline"
+          aria-labelledby="timeline-title"
+          data-testid="milestone-timeline"
+        >
+          <div className="timeline-head">
+            <div className="timeline-heading">
+              <span className="timeline-title" id="timeline-title">{zh.timeline}</span>
+              <span className="timeline-help">仅展示经分类的关键进展与交接</span>
+            </div>
+            <div className="play-controls">
+              {paginationSupported && (
+                <button
+                  type="button"
+                  className="icon-button page-load-btn"
+                  data-testid="events-load-more"
+                  disabled={loadingMore}
+                  onClick={() => void loadMoreEvents()}
+                >
+                  {loadingMore ? zh.loadingMore : hasMoreEvents ? zh.loadMore : '检查增量'}
+                </button>
+              )}
               <button
                 type="button"
-                className="page-btn"
-                onClick={() => setEventWindowExpanded(v => !v)}
+                className="icon-button"
+                data-testid="timeline-step-back"
+                aria-label="上一个关键时刻"
+                onClick={() => stepMilestone(-1)}
               >
-                {eventWindowExpanded
-                  ? `收起为最新 ${EVENT_WINDOW_LIMIT} 条`
-                  : `展开全部 ${filteredOrderedEvents.length} 条`}
+                ‹
               </button>
-            )}
-            <button
-              type="button"
-              className="page-btn"
-              data-testid="events-load-more"
-              disabled={loadingMore || !paginationSupported}
-              aria-disabled={loadingMore || !paginationSupported ? 'true' : undefined}
-              onClick={() => void loadMoreEvents()}
-            >
-              {loadingMore
-                ? zh.loadingMore
-                : !paginationSupported
-                  ? '仅快照模式'
-                  : hasMoreEvents
-                    ? zh.loadMore
-                    : '检查增量事件'}
-            </button>
+              <button
+                type="button"
+                className="icon-button"
+                data-testid="timeline-play"
+                aria-label={playing ? '暂停回放' : '播放回放'}
+                onClick={() => {
+                  if (playing) {
+                    setPlaying(false);
+                    return;
+                  }
+                  if (replayAt === null || replayAt >= end) setReplayAt(start);
+                  setPlaying(true);
+                }}
+              >
+                {playing ? 'Ⅱ' : '▶'}
+              </button>
+              <button
+                type="button"
+                className="icon-button"
+                data-testid="timeline-step-forward"
+                aria-label="下一个关键时刻"
+                onClick={() => stepMilestone(1)}
+              >
+                ›
+              </button>
+              <select
+                className="speed-select"
+                data-testid="timeline-speed"
+                aria-label="回放速度"
+                value={speed}
+                onChange={e => setSpeed(Number(e.target.value))}
+              >
+                <option value={1}>1×</option>
+                <option value={4}>4×</option>
+                <option value={10}>10×</option>
+              </select>
+              <button
+                type="button"
+                className={`icon-button live${!isReplay ? ' active' : ''}`}
+                data-testid="timeline-live"
+                onClick={() => {
+                  setPlaying(false);
+                  setReplayAt(null);
+                }}
+              >
+                LIVE
+              </button>
+            </div>
           </div>
-          {paginationNotice && <span className="page-notice">{paginationNotice}</span>}
-        </div>
-        <div className="replay-controls">
-          <div className="replay-buttons">
-            <button
-              type="button"
-              onClick={() => {
-                setReplayAt(null);
-                setPlaying(false);
-              }}
-            >
-              LIVE
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                if (replayAt === null) setReplayAt(start);
-                setPlaying(v => !v);
-              }}
-            >
-              {playing ? '暂停' : '播放'}
-            </button>
-            <button type="button" onClick={() => step(-1)}>
-              上一步
-            </button>
-            <button type="button" onClick={() => step(1)}>
-              下一步
-            </button>
-            <select
-              aria-label="回放速度"
-              value={speed}
-              onChange={e => setSpeed(Number(e.target.value))}
-            >
-              <option value={1}>1×</option>
-              <option value={10}>10×</option>
-              <option value={100}>100×</option>
-            </select>
-          </div>
-          <div className="scrubber-stack">
-            <input
-              className="scrubber-input"
-              aria-label="回放时间"
-              type="range"
-              min={start}
-              max={sliderMax}
-              value={playheadMs}
-              aria-valuetext={replayAt === null ? 'LIVE' : new Date(replayAt).toISOString()}
-              style={{ '--slider-progress': `${playheadPct.toFixed(3)}%` } as React.CSSProperties}
-              onChange={e => {
-                setPlaying(false);
-                setReplayAt(Number(e.target.value));
-              }}
-            />
-            <div className="gap-band" aria-label="采集缺口带">
-              <span
-                className="gap-playhead"
-                aria-hidden="true"
-                style={{ left: `${playheadPct.toFixed(3)}%` }}
-              />
-              {gapIntervals.length > 0 ? (
-                gapIntervals.map(g => {
+
+          <div className="timeline-track-wrap">
+            <div className="timeline-track">
+              <div className="track-base" />
+              <div className="track-progress" style={{ width: `${playheadPct.toFixed(2)}%` }} />
+              <div
+                className="gap-band-layer"
+                aria-label="采集缺口带"
+                data-testid="timeline-gap-track"
+              >
+                {gapIntervals.map(g => {
+                  const showInlineText = g.widthPct >= GAP_INLINE_LABEL_MIN_WIDTH_PCT;
+                  const widthExpr = `max(${g.widthPct.toFixed(3)}%, 10px)`;
+                  const leftExpr = `min(${g.leftPct.toFixed(3)}%, calc(100% - ${widthExpr}))`;
                   const isActive =
                     selected === g.event.event_id ||
-                    activeGaps.some(a => a.event.event_id === g.event.event_id);
-                  const widthExpr = `max(${g.widthPct.toFixed(4)}%, 24px)`;
-                  const leftExpr = `min(${g.leftPct.toFixed(4)}%, calc(100% - ${widthExpr}))`;
-                  const rangeText = g.isPointFallback
-                    ? g.fromIso.slice(11, 19)
-                    : `${g.fromIso.slice(11, 19)}–${g.toIso.slice(11, 19)} (${formatDuration(g.durationMs)})`;
-                  const bandLabel = g.isOpen
-                    ? `${g.badgeLabel} · ${rangeText}（非空闲）`
-                    : `数据缺失 · ${g.badgeLabel} · ${rangeText}`;
+                    activeReplayGaps.some(a => a.event.event_id === g.event.event_id);
+                  const ariaText = gapHumanSummary(g);
+
                   return (
                     <button
                       type="button"
@@ -1180,65 +1643,468 @@ export function App() {
                       data-testid={`gap-band-${g.event.event_id}`}
                       data-gap-category={g.category}
                       data-gap-open={g.isOpen ? 'true' : 'false'}
-                      data-from={g.fromIso}
-                      data-to={g.toIso}
-                      aria-pressed={selected === g.event.event_id}
-                      className={`gap gap-${g.category}${g.isOpen ? ' gap-open' : ''}${isActive ? ' gap-active' : ''}`}
-                      style={{ width: widthExpr, left: leftExpr }}
-                      title={`${g.badgeLabel} | 起: ${g.fromIso} → 止: ${g.toIso} (${formatDuration(g.durationMs)}) — 数据缺失，非空闲`}
+                      data-width-pct={g.widthPct.toFixed(2)}
+                      className={`gap-segment${g.isOpen ? ' is-open' : ''}${isActive ? ' is-active' : ''}`}
+                      style={{ left: leftExpr, width: widthExpr }}
+                      title={ariaText}
+                      aria-label={ariaText}
+                      onMouseEnter={() => setHoveredGap(g)}
+                      onMouseLeave={() =>
+                        setHoveredGap(prev => (prev?.event.event_id === g.event.event_id ? null : prev))
+                      }
+                      onFocus={() => setHoveredGap(g)}
+                      onBlur={() =>
+                        setHoveredGap(prev => (prev?.event.event_id === g.event.event_id ? null : prev))
+                      }
                       onClick={() => {
                         setPlaying(false);
                         setReplayAt(g.fromMs);
                         setSelected(g.event.event_id);
                       }}
                     >
-                      <span className="gap-band-text">{bandLabel}</span>
+                      {showInlineText && (
+                        <span className="gap-segment-label">
+                          {g.isOpen ? '覆盖恢复中 · 非空闲' : '覆盖不完整 · 非空闲'}
+                        </span>
+                      )}
                     </button>
                   );
-                })
-              ) : (
-                <span className="gap-empty">未记录缺口 ≠ 覆盖完整（不代表期间席位空闲）</span>
-              )}
-            </div>
-            <div className="scrubber-caption">
-              <span>{new Date(start).toISOString().slice(11, 19)}</span>
-              <span>斜纹带 = 数据缺失 / 采集或保留缺口（严禁视为空闲或无活动）</span>
-              <span>{new Date(end).toISOString().slice(11, 19)}</span>
+                })}
+              </div>
+              <input
+                type="range"
+                aria-label="回放时间"
+                data-testid="timeline-slider"
+                min={start}
+                max={sliderMax}
+                step={Math.max(1, Math.round(sliderSpan / 200))}
+                value={playheadMs}
+                aria-valuetext={`${formatClockTime(atIso)}${inReplayGap ? '，采集覆盖不完整' : ''}`}
+                onChange={e => {
+                  setPlaying(false);
+                  const val = Number(e.target.value);
+                  setReplayAt(val >= sliderMax ? null : val);
+                }}
+              />
             </div>
           </div>
-          <div className="replay-readout">
-            <span>{replayAt === null ? 'LIVE' : new Date(replayAt).toISOString()}</span>
-            {activeGaps.length > 0 && (
-              <span
-                className={`gap-now-pill${activeGapIsOpen ? ' gap-now-open' : ''}`}
-                role="status"
-              >
-                {activeGapIsOpen
-                  ? '进行中开放缺口 · 状态可能不完整（非空闲）'
-                  : '当前时刻处于采集缺口，状态可能不完整'}
-              </span>
+
+          <div className="milestones" data-testid="milestone-list">
+            {milestones.length > 0 ? (
+              milestones.map(m => (
+                <button
+                  type="button"
+                  key={m.id}
+                  data-testid={`milestone-${m.id}`}
+                  data-milestone-kind={m.kind}
+                  className={`milestone${selected === m.event.event_id ? ' is-selected' : ''}`}
+                  onClick={() => {
+                    setPlaying(false);
+                    setReplayAt(m.timeMs >= end ? null : m.timeMs);
+                    setSelected(m.event.event_id);
+                  }}
+                >
+                  <span>{m.timeLabel}</span>
+                  <b>{m.label}</b>
+                  {m.subLabel && <small>{m.subLabel}</small>}
+                </button>
+              ))
+            ) : (
+              <span className="milestones-empty">当前窗口暂无已分类的关键时刻</span>
             )}
           </div>
-        </div>
-        <div className="event-list">
-          {displayedEvents.map(e => (
+
+          <div className="timeline-foot">
+            <div className="coverage-hint" aria-live="polite">
+              {activeCoverageHint}
+            </div>
+            {paginationNotice && <span className="pagination-quiet">{paginationNotice}</span>}
+          </div>
+        </section>
+      </main>
+
+      <dialog
+        ref={dialogRef}
+        className="drawer-dialog"
+        data-testid="detail-drawer"
+        aria-labelledby="drawer-title"
+        onClose={() => setSelected(null)}
+        onPointerDown={handleBackdropPointerDown}
+        onPointerUp={handleBackdropPointerUp}
+      >
+        <div className="drawer-sheet" ref={sheetRef}>
+          <div className="drawer-head">
+            <strong>{zh.inspector}</strong>
             <button
               type="button"
-              key={e.event_id}
-              className={isGapEvent(e) ? 'event gap' : 'event'}
-              onClick={() => {
-                setPlaying(false);
-                setReplayAt(Date.parse(e.observed_at));
-                setSelected(e.event_id);
-              }}
+              className="drawer-close"
+              data-testid="drawer-close"
+              aria-label="关闭详情"
+              autoFocus
+              onClick={() => setSelected(null)}
             >
-              <time>{e.source_time?.slice(11, 19) ?? '时间未知'}</time>
-              <b>{eventLabels[e.type] ?? '其他事件'}</b>
-              <span>{eventSeatLabels.get(e.event_id) ?? e.entity_json.agy_seat ?? '未关联'}</span>
+              ×
             </button>
-          ))}
+          </div>
+
+          <div className="drawer-content">
+            <div className="drawer-type">{drawerContent.eyebrow}</div>
+            <h2 id="drawer-title">{drawerContent.title}</h2>
+            <p className="drawer-lead">{drawerContent.lead}</p>
+
+            <div className="drawer-tabs" role="tablist" aria-label="详情内容">
+              <button
+                ref={el => {
+                  drawerTabRefs.current.overview = el;
+                }}
+                type="button"
+                role="tab"
+                id="drawer-tab-overview"
+                data-testid="drawer-tab-overview"
+                aria-selected={drawerTab === 'overview'}
+                tabIndex={drawerTab === 'overview' ? 0 : -1}
+                onClick={() => setDrawerTab('overview')}
+                onKeyDown={e => handleDrawerTabKeyDown(e, 'overview')}
+              >
+                {zh.overview}
+              </button>
+              <button
+                ref={el => {
+                  drawerTabRefs.current.evidence = el;
+                }}
+                type="button"
+                role="tab"
+                id="drawer-tab-evidence"
+                data-testid="drawer-tab-evidence"
+                aria-selected={drawerTab === 'evidence'}
+                tabIndex={drawerTab === 'evidence' ? 0 : -1}
+                onClick={() => setDrawerTab('evidence')}
+                onKeyDown={e => handleDrawerTabKeyDown(e, 'evidence')}
+              >
+                {zh.evidence}
+              </button>
+            </div>
+
+            <div
+              role="tabpanel"
+              aria-labelledby="drawer-tab-overview"
+              data-testid="drawer-panel-overview"
+              hidden={drawerTab !== 'overview'}
+            >
+              <div className="drawer-section">
+                <div className="info-panel">
+                  <p>{drawerContent.body}</p>
+                  <p className="info-meta">
+                    {drawerContent.projectText && <span>项目：{drawerContent.projectText}</span>}
+                    <span>状态：{drawerContent.statusText}</span>
+                    {drawerContent.qaText && <span>{drawerContent.qaText}</span>}
+                    {drawerContent.timeText && <span>{drawerContent.timeText}</span>}
+                  </p>
+                </div>
+              </div>
+
+              {selectedRole && selectedRole.parallelItems.length > 1 && !primaryGap && (
+                <div className="drawer-section">
+                  <h3>并行推进</h3>
+                  <ul className="drawer-parallel-list">
+                    {selectedRole.parallelItems.map(item => (
+                      <li key={item.key}>
+                        <strong>{item.taskTitle}</strong>
+                        <span>
+                          {item.projectName} · {item.stateLabel}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {overviewTelemetry && (
+                <div className="drawer-section" data-testid="drawer-telemetry">
+                  <h3>{overviewTelemetry.heading}</h3>
+                  <dl className="detail-list">
+                    {overviewTelemetry.model && (
+                      <>
+                        <dt>模型</dt>
+                        <dd>{overviewTelemetry.model}</dd>
+                      </>
+                    )}
+                    {overviewTelemetry.inputTokens !== null && (
+                      <>
+                        <dt>输入 Token</dt>
+                        <dd>{overviewTelemetry.inputTokens.toLocaleString()}</dd>
+                      </>
+                    )}
+                    {overviewTelemetry.outputTokens !== null && (
+                      <>
+                        <dt>输出 Token</dt>
+                        <dd>{overviewTelemetry.outputTokens.toLocaleString()}</dd>
+                      </>
+                    )}
+                    {overviewTelemetry.cacheReadTokens !== null && (
+                      <>
+                        <dt>缓存读取</dt>
+                        <dd>{overviewTelemetry.cacheReadTokens.toLocaleString()}</dd>
+                      </>
+                    )}
+                    {overviewTelemetry.cacheHitRate !== null && (
+                      <>
+                        <dt>缓存命中率</dt>
+                        <dd>{formatRatePct(overviewTelemetry.cacheHitRate)}</dd>
+                      </>
+                    )}
+                    {overviewTelemetry.ttftMs !== null && (
+                      <>
+                        <dt>首字耗时</dt>
+                        <dd>{formatMs(overviewTelemetry.ttftMs)}</dd>
+                      </>
+                    )}
+                    {overviewTelemetry.speedTps !== null && (
+                      <>
+                        <dt>输出速度</dt>
+                        <dd>{formatTps(overviewTelemetry.speedTps)}</dd>
+                      </>
+                    )}
+                    {overviewTelemetry.requests !== null && (
+                      <>
+                        <dt>请求次数</dt>
+                        <dd>{overviewTelemetry.requests.toLocaleString()}</dd>
+                      </>
+                    )}
+                    {overviewTelemetry.quotaFraction !== null && (
+                      <>
+                        <dt>额度占比</dt>
+                        <dd>{formatQuotaFraction(overviewTelemetry.quotaFraction, 'short')}</dd>
+                      </>
+                    )}
+                  </dl>
+                </div>
+              )}
+            </div>
+
+            <div
+              role="tabpanel"
+              aria-labelledby="drawer-tab-evidence"
+              data-testid="drawer-panel-evidence"
+              hidden={drawerTab !== 'evidence'}
+            >
+              <div className="drawer-section">
+                <p className="evidence-note">
+                  仅供核对的原始记录、绑定关系与覆盖依据；缺口与推断均保持原样，不臆造缺失字段。
+                </p>
+
+                <dl className="detail-list evidence-code">
+                  <dt>证据类型</dt>
+                  <dd>{evidence?.evidence_type ?? '—'}</dd>
+                  <dt>置信度</dt>
+                  <dd>{notOccurredYet ? 'unknown' : (evidence?.confidence ?? edge?.confidence ?? 'unknown')}</dd>
+                  <dt>事件 ID</dt>
+                  <dd>{evidence?.event_id ?? '—'}</dd>
+                  <dt>序号 seq</dt>
+                  <dd>{evidence?.seq !== undefined ? String(evidence.seq) : '未分配'}</dd>
+                  <dt>来源</dt>
+                  <dd>{evidence?.source ?? '—'}</dd>
+                  <dt>来源实例</dt>
+                  <dd>
+                    {evidence
+                      ? `${evidence.source_instance} · 版本 ${evidence.source_version ?? '未标记'}`
+                      : '—'}
+                  </dd>
+                  <dt>source_key</dt>
+                  <dd>{evidence?.source_key ?? '—'}</dd>
+                  <dt>源时间</dt>
+                  <dd>{evidence?.source_time ?? '—'}</dd>
+                  <dt>观测时间</dt>
+                  <dd>{evidence?.observed_at ?? '—'}</dd>
+                  <dt>新鲜度</dt>
+                  <dd>{freshnessText}</dd>
+                  <dt>额度分母</dt>
+                  <dd>
+                    {selectedSeatTelemetry?.quotaFraction !== null &&
+                    selectedSeatTelemetry?.quotaFraction !== undefined
+                      ? formatQuotaFraction(selectedSeatTelemetry.quotaFraction, 'full')
+                      : '未提供（不估算额度）'}
+                  </dd>
+                  {primaryGap && (
+                    <>
+                      <dt>缺口区间</dt>
+                      <dd>
+                        {primaryGap.fromIso} →{' '}
+                        {primaryGap.isOpen ? `${primaryGap.toIso}（持续中）` : primaryGap.toIso}（
+                        {formatDuration(primaryGap.durationMs)}）
+                      </dd>
+                      <dt>缺口原因</dt>
+                      <dd>
+                        {primaryGap.reason ?? 'unspecified'}
+                        {primaryGap.seqRange ? ` · ${primaryGap.seqRange}` : ''}
+                      </dd>
+                    </>
+                  )}
+                  <dt>关联摘要</dt>
+                  <dd>{bindingSummary}</dd>
+                </dl>
+              </div>
+
+              {chain && (
+                <div className="drawer-section" data-testid="drawer-evidence-chain">
+                  <h3>关联证据链（来源 → 绑定 → 置信度 → 冲突原因）</h3>
+                  <ol className="chain-list">
+                    <li className="chain-step chain-source">
+                      <div className="chain-head">
+                        <span>1. 来源</span>
+                        <small>{chain.sourceStage.evidenceTypeLabel}</small>
+                      </div>
+                      <p>{chain.sourceStage.summary}</p>
+                      <p className="chain-meta">
+                        {chain.sourceStage.eventMeta} · {chain.sourceStage.versionLabel}
+                      </p>
+                      <p className="chain-meta">{chain.sourceStage.healthLabel}</p>
+                    </li>
+
+                    <li className="chain-step chain-binding">
+                      <div className="chain-head">
+                        <span>2. 绑定</span>
+                        <small>{chain.bindingStage.summaryText}</small>
+                      </div>
+                      <p>{chain.bindingStage.seatPath}</p>
+                      {chain.bindingStage.entityTags.length > 0 && (
+                        <div className="tag-row">
+                          {chain.bindingStage.entityTags.map(tag => (
+                            <span className="entity-tag" key={tag}>
+                              {tag}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      {chain.bindingStage.relatedLinks.length > 0 && (
+                        <ul className="link-list">
+                          {chain.bindingStage.relatedLinks.map(item => (
+                            <li
+                              key={item.link.link_id}
+                              className={`link-item${item.rejectedIdentity ? ' link-rejected' : ''}${!item.activeAtReplay ? ' link-inactive' : ''}`}
+                            >
+                              <div className="link-route">
+                                {item.link.from_type}:{item.link.from_id} → {item.link.to_type}:
+                                {item.link.to_id}
+                              </div>
+                              <div className="link-meta">
+                                <span>{item.relationLabel}</span>
+                                <span>{item.confidenceLabel}</span>
+                                {item.rejectedIdentity && <span>已排除（共享凭据）</span>}
+                                {!item.activeAtReplay && <span>回放时刻未生效</span>}
+                              </div>
+                              <div className="link-meta">
+                                <span>
+                                  {item.link.valid_from} ~ {item.link.valid_to ?? '当前'}
+                                </span>
+                                {item.link.evidence_ref && (
+                                  <button
+                                    type="button"
+                                    className="link-jump"
+                                    onClick={() => setSelected(item.link.evidence_ref!)}
+                                  >
+                                    证据 #{item.link.evidence_ref}
+                                  </button>
+                                )}
+                              </div>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </li>
+
+                    <li
+                      className={`chain-step chain-confidence${chain.confidenceStage.isUncertain ? ' is-uncertain' : ' is-exact'}`}
+                    >
+                      <div className="chain-head">
+                        <span>3. 置信度</span>
+                        <small>{chain.confidenceStage.badgeLabel}</small>
+                      </div>
+                      <p>{chain.confidenceStage.basisText}</p>
+                    </li>
+
+                    <li className={`chain-step chain-conflict sev-${chain.conflictStage.severity}`}>
+                      <div className="chain-head">
+                        <span>4. 冲突与未关联原因</span>
+                        <small>{chain.conflictStage.headline}</small>
+                      </div>
+                      <ul className="reason-list">
+                        {chain.conflictStage.reasons.map((reason, idx) => (
+                          <li key={idx}>{reason}</li>
+                        ))}
+                      </ul>
+                      {chain.conflictStage.rejectedCredentialNote && (
+                        <p className="chain-meta">{chain.conflictStage.rejectedCredentialNote}</p>
+                      )}
+                    </li>
+                  </ol>
+                </div>
+              )}
+
+              {entityItems.length > 0 && (
+                <div className="drawer-section">
+                  <h3>实体标识（entity_json）</h3>
+                  <dl className="detail-list evidence-code">
+                    {entityItems.map(item => (
+                      <React.Fragment key={item.key}>
+                        <dt>{item.key}</dt>
+                        <dd>{item.value}</dd>
+                      </React.Fragment>
+                    ))}
+                  </dl>
+                </div>
+              )}
+
+              {payloadItems.length > 0 && (
+                <div className="drawer-section">
+                  <h3>已脱敏载荷</h3>
+                  <dl className="detail-list evidence-code">
+                    {payloadItems.map(item => (
+                      <React.Fragment key={item.key}>
+                        <dt>{item.key}</dt>
+                        <dd>{item.value}</dd>
+                      </React.Fragment>
+                    ))}
+                  </dl>
+                </div>
+              )}
+
+              {displayView?.sources && displayView.sources.length > 0 && (
+                <div className="drawer-section">
+                  <h3>来源健康（{isReplay ? '当前快照参考' : '实时'}）</h3>
+                  <ul className="source-health-list">
+                    {displayView.sources.map(s => (
+                      <li key={s.id} className="evidence-code">
+                        <strong>{s.id}</strong>：{s.message}
+                        {s.stale ? ' · 已过期' : ''}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {activeGaps.length > 0 && !primaryGap && (
+                <div className="drawer-section">
+                  <h3>关联缺口区间</h3>
+                  <ul className="source-health-list">
+                    {activeGaps.map(g => (
+                      <li key={g.event.event_id} className="evidence-code">
+                        <button
+                          type="button"
+                          className="link-jump"
+                          onClick={() => setSelected(g.event.event_id)}
+                        >
+                          {g.badgeLabel} · {g.fromIso.slice(11, 19)}–{g.toIso.slice(11, 19)}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+          </div>
         </div>
-      </section>
-    </main>
+      </dialog>
+    </div>
   );
 }

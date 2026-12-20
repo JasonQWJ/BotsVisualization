@@ -656,8 +656,39 @@ export function resolveInspectorSubject(params: {
   atIso?: string;
 }): InspectorSubject {
   const { selected, view, ordered, gapIntervals, replayAt, snapshot } = params;
-  const node = selected ? view?.nodes.find(n => n.id === selected) : undefined;
-  const edge = selected ? view?.edges.find(e => e.id === selected) : undefined;
+  const viewNode = selected ? view?.nodes.find(n => n.id === selected) : undefined;
+  const virtualSeatNode: GraphNode | undefined =
+    !viewNode && selected && selected.startsWith('seat:') && isSeatId(selected.slice(5))
+      ? {
+          id: selected,
+          label: selected.slice(5),
+          kind: 'seat',
+          seat: selected.slice(5) as SeatId,
+          x: 0,
+          y: 0,
+        }
+      : undefined;
+  const node = viewNode ?? virtualSeatNode;
+
+  const viewEdge = selected ? view?.edges.find(e => e.id === selected) : undefined;
+  const backingLink =
+    !viewEdge && selected ? snapshot?.links?.find(l => l.link_id === selected) : undefined;
+  const virtualEdge: GraphEdge | undefined = backingLink
+    ? {
+        id: backingLink.link_id,
+        from: `${backingLink.from_type}:${backingLink.from_id}`,
+        to: `${backingLink.to_type}:${backingLink.to_id}`,
+        kind:
+          backingLink.confidence !== 'exact' || !backingLink.evidence_ref
+            ? 'inferred'
+            : backingLink.relation === 'message'
+              ? 'message'
+              : 'dependency',
+        confidence: backingLink.confidence,
+        evidence_ref: backingLink.evidence_ref,
+      }
+    : undefined;
+  const edge = viewEdge ?? virtualEdge;
   const foundInView = selected ? view?.events.find(e => e.event_id === selected) : undefined;
   const foundGapFallback =
     !foundInView && selected

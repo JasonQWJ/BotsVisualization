@@ -1,247 +1,269 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import type { SourceHealth } from '../../protocol';
 import { useCockpit, connect } from '../store/cockpit-store';
 import { zh } from '../locales/zh-CN';
 import {
   buildSeatTelemetryMap,
   formatCompactTokens,
-  formatQuotaFraction,
   formatRatePct,
   formatTps,
 } from '../telemetry';
-
-const labels: Record<string, string> = {
-  working: '执行中',
-  waiting_human: '等待人',
-  source_error: '来源异常',
-  suspected_stall: '疑似停滞',
-  blocked: '阻塞',
-  done: '完成',
-  idle: '空闲',
-  unknown: '未知',
-};
-
-interface ClassifiedSource {
-  source: SourceHealth;
-  rank: number;
-  badge: string;
-  severityClass: 'sev-critical' | 'sev-warning' | 'sev-stale' | 'sev-muted' | 'sev-ok';
-}
-
-function classifySource(source: SourceHealth): ClassifiedSource {
-  if (source.state === 'incompatible') {
-    return { source, rank: 0, badge: '不兼容', severityClass: 'sev-critical' };
-  }
-  if (source.state === 'degraded') {
-    return { source, rank: 1, badge: '降级', severityClass: 'sev-warning' };
-  }
-  if ((source.state === 'ok' && Boolean(source.stale)) || source.state === 'unknown') {
-    return {
-      source,
-      rank: 2,
-      badge: source.stale ? '已过期' : '待确认',
-      severityClass: 'sev-stale',
-    };
-  }
-  if (source.state === 'disabled') {
-    return { source, rank: 3, badge: '未启用', severityClass: 'sev-muted' };
-  }
-  return { source, rank: 4, badge: '正常', severityClass: 'sev-ok' };
-}
+import {
+  buildAttentionItems,
+  buildDisplaySnapshot,
+  buildRoleCardModels,
+} from '../human-display';
 
 export function App() {
   const { snapshot, error, resetNotice, open, refresh } = useCockpit();
   const [notice, setNotice] = useState('');
 
-  useEffect(() => connect('panel'), []);
+  useEffect(() => {
+    connect('panel');
+  }, []);
 
-  const known = snapshot?.seats.reduce((n, s) => n + (s.needs_you ?? 0), 0) ?? 0;
-  const incomplete = snapshot?.seats.some(s => s.needs_you === null) ?? true;
+  const displayView = useMemo(
+    () =>
+      snapshot
+        ? buildDisplaySnapshot(snapshot, snapshot, snapshot.generated_at, false)
+        : null,
+    [snapshot],
+  );
 
-  const health = useMemo(() => {
-    const all = (snapshot?.sources ?? []).map(classifySource).sort((a, b) => a.rank - b.rank);
-    const criticalCount = all.filter(x => x.rank === 0).length;
-    const degradedCount = all.filter(x => x.rank === 1).length;
-    const staleCount = all.filter(x => x.rank === 2).length;
-    const disabledCount = all.filter(x => x.rank === 3).length;
-    const okCount = all.filter(x => x.rank === 4).length;
-    const alerts = all.filter(x => x.rank < 4);
-    const problemCount = criticalCount + degradedCount;
-    const overallClass =
-      criticalCount > 0
-        ? 'sev-critical'
-        : degradedCount > 0
-          ? 'sev-warning'
-          : staleCount > 0
-            ? 'sev-stale'
-            : 'sev-ok';
-    return {
-      total: all.length,
-      criticalCount,
-      degradedCount,
-      staleCount,
-      disabledCount,
-      okCount,
-      problemCount,
-      alerts,
-      overallClass,
-    };
-  }, [snapshot]);
+  const effectiveLinks = snapshot?.links ?? displayView?.links ?? [];
+
+  const seatTelemetryMap = useMemo(
+    () =>
+      displayView
+        ? buildSeatTelemetryMap({
+            events: displayView.events,
+            links: effectiveLinks,
+            seats: displayView.seats,
+            fallbackSeats: snapshot?.seats,
+            atIso: displayView.generated_at,
+            isReplay: false,
+          })
+        : new Map(),
+    [displayView, effectiveLinks, snapshot?.seats],
+  );
+
+  const roleModels = useMemo(
+    () =>
+      displayView
+        ? buildRoleCardModels({
+            view: displayView,
+            links: effectiveLinks,
+            telemetryMap: seatTelemetryMap,
+            atIso: displayView.generated_at,
+            isReplay: false,
+            inReplayGap: false,
+          })
+        : [],
+    [displayView, effectiveLinks, seatTelemetryMap],
+  );
+
+  const attentionItems = useMemo(
+    () =>
+      displayView
+        ? buildAttentionItems({
+            roleModels,
+            view: displayView,
+            links: effectiveLinks,
+            atIso: displayView.generated_at,
+            inReplayGap: false,
+          })
+        : [],
+    [displayView, roleModels, effectiveLinks],
+  );
+
+  const activeCount = useMemo(
+    () =>
+      roleModels.filter(r =>
+        ['working', 'waiting_human', 'blocked', 'suspected_stall'].includes(r.state),
+      ).length,
+    [roleModels],
+  );
 
   const openGapCount = snapshot?.open_gaps?.length ?? 0;
   const closedGapCount = useMemo(
     () =>
-      (snapshot?.events ?? []).filter(e => e.evidence_type === 'gap' || e.type === 'gap').length,
+      (snapshot?.events ?? []).filter(
+        e => e.evidence_type === 'gap' || e.type === 'gap' || e.event_kind === 'gap',
+      ).length,
     [snapshot],
   );
 
-  const seatTelemetryMap = useMemo(
-    () =>
-      snapshot
-        ? buildSeatTelemetryMap({
-            events: snapshot.events,
-            links: snapshot.links ?? [],
-            seats: snapshot.seats,
-            fallbackSeats: snapshot.seats,
-            atIso: snapshot.generated_at,
-            isReplay: false,
-          })
-        : new Map(),
-    [snapshot],
-  );
+  const sourceHealthSummary = useMemo(() => {
+    const sources = snapshot?.sources ?? [];
+    let problemCount = 0;
+    let staleCount = 0;
+    for (const s of sources) {
+      if (s.state === 'incompatible' || s.state === 'degraded') problemCount += 1;
+      else if (s.state === 'ok' && s.stale) staleCount += 1;
+    }
+    if (problemCount > 0) return `部分数据源状态受限（${problemCount}），详情在主区核验`;
+    if (staleCount > 0) return `${staleCount} 个数据源待刷新`;
+    return null;
+  }, [snapshot]);
 
-  const gapPillText =
-    openGapCount > 0 && closedGapCount > 0
-      ? `进行中缺口 ${openGapCount} 处 · 历史缺口 ${closedGapCount} 处 · 非空闲`
-      : openGapCount > 0
-        ? `进行中缺口 ${openGapCount} 处 · 非空闲`
-        : closedGapCount > 0
-          ? `含 ${closedGapCount} 处采集/保留缺口 · 非空闲`
-          : null;
+  const gapHintText =
+    openGapCount > 0
+      ? `进行中覆盖缺口 ${openGapCount} 处 · 期间不视为空闲`
+      : closedGapCount > 0
+        ? `当前窗口含 ${closedGapCount} 处历史覆盖缺口`
+        : null;
+
+  const primaryAttention = attentionItems[0] ?? null;
+
+  const handleOpenCockpit = async () => {
+    setNotice(await open());
+  };
 
   return (
-    <main className="panel">
-      <div className="panel-head">
-        <h1>席位态势</h1>
-        <button type="button" onClick={() => void refresh()}>
-          刷新
+    <main className="panel" data-testid="summary-panel">
+      <div className="panel-kicker">
+        <span>ORCA · 侧栏概览</span>
+        <button
+          type="button"
+          className="panel-refresh-btn"
+          data-testid="panel-refresh"
+          onClick={() => void refresh()}
+        >
+          {zh.refresh}
         </button>
       </div>
-      {snapshot?.mode === 'mock' && <p className="mock">{zh.mock}</p>}
+
+      <div className="panel-heading">
+        <h1>团队概览</h1>
+        <p className="panel-sub">
+          今天 · 6 个角色{activeCount > 0 ? ` · ${activeCount} 位推进中` : ''}
+        </p>
+      </div>
+
+      {snapshot?.mode === 'mock' && <p className="demo-label panel-demo">{zh.mock}</p>}
+
       {error && (
-        <p role="alert" className="warning">
-          {error}
+        <p role="alert" className="panel-notice panel-notice-error">
+          暂时无法读取观察数据，请稍后重试。
         </p>
       )}
+
       {resetNotice && (
-        <p role="status" className="panel-reset-pill">
+        <p role="status" className="panel-notice panel-notice-muted">
           {resetNotice}
         </p>
       )}
-      {health.total > 0 && (
-        <section className={`panel-health ${health.overallClass}`} aria-label="来源健康态势">
-          <div className="health-summary">
-            <strong className="health-title">
-              {health.problemCount > 0
-                ? `来源异常 ${health.problemCount}`
-                : health.staleCount > 0
-                  ? `来源陈旧 ${health.staleCount}`
-                  : `来源状态 · 正常 ${health.okCount}/${health.total}`}
-            </strong>
-            <div className="health-counts">
-              {health.criticalCount > 0 && (
-                <span className="sev-chip sev-critical">不兼容 {health.criticalCount}</span>
-              )}
-              {health.degradedCount > 0 && (
-                <span className="sev-chip sev-warning">降级 {health.degradedCount}</span>
-              )}
-              {health.staleCount > 0 && (
-                <span className="sev-chip sev-stale">陈旧 {health.staleCount}</span>
-              )}
-              {health.disabledCount > 0 && (
-                <span className="sev-chip sev-muted">未启用 {health.disabledCount}</span>
-              )}
+
+      <section
+        className={`panel-need${attentionItems.length === 0 ? ' is-calm' : ''}`}
+        data-testid="panel-needs-you"
+        aria-label="需要你"
+      >
+        {primaryAttention ? (
+          <>
+            <div className="panel-need-top">
+              <span aria-hidden="true">◇</span>
+              <span>需要你 · {attentionItems.length} 项</span>
             </div>
+            <h2 className="panel-need-title">{primaryAttention.title}</h2>
+            <div className="panel-need-foot">
+              <span className="panel-need-meta">{primaryAttention.meta.roleName}</span>
+              <button
+                type="button"
+                className="text-action"
+                onClick={() => void handleOpenCockpit()}
+              >
+                在主区查看 →
+              </button>
+            </div>
+          </>
+        ) : (
+          <div className="panel-need-calm">
+            <span className="panel-need-label">需要你</span>
+            <span className="panel-need-empty">当前无待确认事项</span>
           </div>
-          {health.alerts.length > 0 && (
-            <ul className="health-list">
-              {health.alerts.map(item => (
-                <li
-                  key={item.source.id}
-                  data-severity={item.severityClass}
-                  className={`health-row ${item.severityClass}`}
-                >
-                  <span className={`sev-chip ${item.severityClass}`}>{item.badge}</span>
-                  <div className="health-copy">
-                    <b className="health-source-id">{item.source.id}</b>
-                    <span className="health-message">
-                      {item.source.message}
-                      {item.source.stale && item.source.state !== 'ok' ? ' · 已过期' : ''}
-                    </span>
-                  </div>
-                </li>
-              ))}
-            </ul>
-          )}
-        </section>
-      )}
-      {gapPillText && (
+        )}
+      </section>
+
+      {gapHintText && (
         <p
-          className={`panel-gap-pill${openGapCount > 0 ? ' panel-gap-open' : ''}`}
+          className={`panel-gap-indicator${openGapCount > 0 ? ' is-open' : ''}`}
+          data-testid="panel-gap-indicator"
           role="status"
         >
-          {gapPillText}
+          {gapHintText}
         </p>
       )}
-      <div className="need-box">
-        <span>需要你{incomplete ? '（至少）' : ''}</span>
-        <strong>{incomplete && known === 0 ? '未知' : `${incomplete ? '≥' : ''}${known}`}</strong>
+
+      {sourceHealthSummary && (
+        <p
+          className="panel-source-notice"
+          data-testid="panel-source-notice"
+          role="status"
+        >
+          {sourceHealthSummary}
+        </p>
+      )}
+
+      <div className="panel-section-head">
+        <span>团队成员</span>
+        <span>{roleModels.length || 6} 位</span>
       </div>
-      <div className="capsules">
-        {snapshot?.seats.map(s => {
-          const t = seatTelemetryMap.get(s.id);
+
+      <div className="panel-role-list" data-testid="panel-role-list">
+        {roleModels.map(r => {
+          const t = seatTelemetryMap.get(r.id);
+          const usageParts: string[] = [];
+          if (t?.totalTokens !== null && t?.totalTokens !== undefined) {
+            usageParts.push(`${formatCompactTokens(t.totalTokens)} tok`);
+          }
+          if (t?.cacheHitRate !== null && t?.cacheHitRate !== undefined) {
+            usageParts.push(`缓存 ${formatRatePct(t.cacheHitRate)}`);
+          }
+          if (t?.tokensPerSec !== null && t?.tokensPerSec !== undefined) {
+            usageParts.push(formatTps(t.tokensPerSec));
+          }
+          const usageLine = usageParts.length > 0 ? usageParts.join(' · ') : null;
+
           return (
-            <div className="capsule" data-state={s.state} key={s.id}>
-              <div className="capsule-main">
-                <div className="capsule-ident">
-                  <b className="capsule-id">{s.id}</b>
-                  <small className="capsule-role">{s.role}</small>
-                </div>
-                <div className="capsule-badges">
-                  <span className={`state-pill state-${s.state}`}>{labels[s.state] ?? '未知'}</span>
-                  {s.needs_you !== null && s.needs_you > 0 && (
-                    <em className="needs-pill" aria-label={`需要你 ${s.needs_you}`}>
-                      待办 {s.needs_you}
-                    </em>
+            <div
+              className="panel-role"
+              key={r.id}
+              data-testid={`panel-seat-${r.id}`}
+              data-state={r.state}
+            >
+              <span className={`avatar avatar-sm ${r.meta.tone}`} aria-hidden="true">
+                {r.meta.mark}
+              </span>
+              <div className="panel-role-body">
+                <div className="panel-role-top">
+                  <span className="panel-role-name">{r.meta.roleName}</span>
+                  <span className="panel-role-id">{r.id}</span>
+                  {r.qaApplicable && r.qaRound !== null && (
+                    <span className="panel-qa-pill">QA {r.qaRound}/2</span>
                   )}
-                  {s.qa_applicable && s.qa_round !== null && (
-                    <i className="qa-pill">QA {s.qa_round}/2</i>
-                  )}
                 </div>
+                <span className="panel-role-task">{r.taskTitle}</span>
+                {usageLine && <span className="panel-role-usage">{usageLine}</span>}
               </div>
-              <div className="capsule-telemetry">
-                {t?.model && <span className="capsule-model">{t.model}</span>}
-                <span>
-                  {t?.totalTokens !== null && t?.totalTokens !== undefined
-                    ? `${formatCompactTokens(t.totalTokens)} tok`
-                    : '— tok'}
-                </span>
-                {t?.cacheHitRate !== null && t?.cacheHitRate !== undefined && (
-                  <span>缓存 {formatRatePct(t.cacheHitRate)}</span>
-                )}
-                {t?.tokensPerSec !== null && t?.tokensPerSec !== undefined && (
-                  <span>{formatTps(t.tokensPerSec)}</span>
-                )}
-                <span>额度 {formatQuotaFraction(t?.quotaFraction ?? s.quota_fraction, 'short')}</span>
-              </div>
+              <span className={`status ${r.statusTone}`}>
+                <i aria-hidden="true" />
+                {r.statusLabel}
+              </span>
             </div>
           );
         })}
       </div>
-      <button type="button" className="primary" onClick={async () => setNotice(await open())}>
+
+      <button
+        type="button"
+        className="panel-primary-btn"
+        data-testid="panel-open-cockpit"
+        onClick={() => void handleOpenCockpit()}
+      >
         打开主区指挥台
       </button>
-      <p className="hint">{notice || zh.manual}</p>
+
+      <p className="panel-bottom">{notice || zh.manual}</p>
     </main>
   );
 }

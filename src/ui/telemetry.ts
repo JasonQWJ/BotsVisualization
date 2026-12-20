@@ -35,6 +35,10 @@ export interface SeatTelemetrySummary {
   tokensPerSec: number | null;
   quotaFraction: number | null;
   lastObservedAt: string | null;
+  windowDate: string | null;
+  timezone: string | null;
+  requests: number | null;
+  fromUsageToday: boolean;
 }
 
 const TELEMETRY_KEYS = [
@@ -232,8 +236,37 @@ export function buildSeatTelemetryMap(params: {
       }
     }
 
+    const usageToday = !isReplay
+      ? (seatView?.usage_today ?? fallbackSeat?.usage_today ?? null)
+      : null;
+
+    const todayModel = usageToday ? safeModel(usageToday.model) : null;
+    const todayInput = usageToday ? finiteNonNeg(usageToday.input_tokens) : null;
+    const todayOutput = usageToday ? finiteNonNeg(usageToday.output_tokens) : null;
+    const todayCacheRead = usageToday ? finiteNonNeg(usageToday.cache_read_tokens) : null;
+    const todayCacheHitRate = usageToday ? validFraction(usageToday.cache_hit_rate) : null;
+    const todayTtftMs = usageToday ? finiteNonNeg(usageToday.ttft_ms) : null;
+    const todaySpeedTps = usageToday ? finiteNonNeg(usageToday.speed_tps) : null;
+    const todayRequests =
+      usageToday && typeof usageToday.requests === 'number' && Number.isFinite(usageToday.requests) && usageToday.requests >= 0
+        ? Math.floor(usageToday.requests)
+        : null;
+    const todayHasTotal = todayInput !== null || todayOutput !== null;
+    const todayTotal = todayHasTotal ? (todayInput ?? 0) + (todayOutput ?? 0) : null;
+    const hasUsageTodayValues = Boolean(
+      usageToday &&
+        (todayModel !== null ||
+          todayInput !== null ||
+          todayOutput !== null ||
+          todayCacheRead !== null ||
+          todayCacheHitRate !== null ||
+          todayTtftMs !== null ||
+          todaySpeedTps !== null),
+    );
+
     const totalTokens =
       seatView?.usage_tokens ??
+      todayTotal ??
       (hasStreamTotal ? streamTotalSum : null) ??
       (!isReplay ? (fallbackSeat?.usage_tokens ?? null) : null);
 
@@ -246,19 +279,23 @@ export function buildSeatTelemetryMap(params: {
 
     result.set(seatId, {
       seatId,
-      hasDetailedTelemetry: Boolean(acc?.hasDetailedTelemetry),
-      sampleCount: acc?.sampleCount ?? 0,
-      model: acc?.model ?? null,
-      inputTokens: hasInput ? inputSum : null,
-      outputTokens: hasOutput ? outputSum : null,
-      cacheReadTokens: hasCacheRead ? cacheReadSum : null,
+      hasDetailedTelemetry: Boolean(acc?.hasDetailedTelemetry || hasUsageTodayValues),
+      sampleCount: acc?.sampleCount ?? todayRequests ?? 0,
+      model: todayModel ?? acc?.model ?? null,
+      inputTokens: todayInput ?? (hasInput ? inputSum : null),
+      outputTokens: todayOutput ?? (hasOutput ? outputSum : null),
+      cacheReadTokens: todayCacheRead ?? (hasCacheRead ? cacheReadSum : null),
       totalTokens,
-      cacheHitRate: acc?.cacheHitRate ?? null,
-      ttftMs: acc?.ttftMs ?? null,
+      cacheHitRate: todayCacheHitRate ?? acc?.cacheHitRate ?? null,
+      ttftMs: todayTtftMs ?? acc?.ttftMs ?? null,
       durationMs: acc?.durationMs ?? null,
-      tokensPerSec: acc?.tokensPerSec ?? null,
+      tokensPerSec: todaySpeedTps ?? acc?.tokensPerSec ?? null,
       quotaFraction,
       lastObservedAt: acc?.lastObservedAt ?? null,
+      windowDate: usageToday?.window_date ?? null,
+      timezone: usageToday?.timezone ?? null,
+      requests: todayRequests,
+      fromUsageToday: hasUsageTodayValues,
     });
   }
 

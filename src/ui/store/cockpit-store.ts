@@ -2,7 +2,11 @@ import { create } from 'zustand';
 import type { EventRow, IpcRequests, Snapshot } from '../../protocol';
 
 interface OrcaBridge {
-  plugin: {
+  document?: {
+    get?: () => unknown;
+    onDidChange?: (handler: (doc: unknown) => void) => { dispose: () => void };
+  };
+  plugin?: {
     request: (name: string, input: unknown, opts?: unknown) => Promise<unknown>;
     on: (name: string, handler: (payload: { version: number }) => void) => { dispose: () => void };
   };
@@ -11,6 +15,17 @@ interface OrcaBridge {
 declare global {
   interface Window {
     orca?: OrcaBridge;
+  }
+}
+
+export function notifyEditorDocumentReady(): void {
+  try {
+    const maybePromise = window.orca?.document?.get?.();
+    if (maybePromise && typeof (maybePromise as PromiseLike<unknown>).then === 'function') {
+      void Promise.resolve(maybePromise).catch(() => {});
+    }
+  } catch {
+    // Non-blocking custom editor document handshake for host readiness.
   }
 }
 
@@ -300,7 +315,7 @@ export const useCockpit = create<CockpitState>((set, get) => ({
           lastSeq: bounds.maxSeq,
           hasMoreEvents: false,
           paginationSupported: false,
-          paginationNotice: '当前为演示/离线快照模式，服务端 events.page 未连接',
+          paginationNotice: '当前为离线演示模式，仅展示已内置快照',
           resetNotice: opts?.preserveResetNotice ? state.resetNotice : null,
           knownProjects: extractProjects(snap, snap.events, state.knownProjects),
         }));
@@ -405,7 +420,7 @@ export const useCockpit = create<CockpitState>((set, get) => ({
 
       const nextHasMore = !nextBackfillComplete || nextTailHasMore;
       const nextResetNotice = resetRequired
-        ? '检测到事件仓保留期裁剪或序号重置（reset_required），已重同步至最新快照基线。'
+        ? '历史记录发生保留裁剪或基线切换，已自动同步到最新可用快照。'
         : opts?.preserveResetNotice
           ? state.resetNotice
           : null;
@@ -491,7 +506,7 @@ export const useCockpit = create<CockpitState>((set, get) => ({
 
       if (res?.reset_required) {
         const notice =
-          '历史分页游标跨越保留裁剪或序号重置边界（reset_required），已自动刷新基线快照并合并裁剪缺口。';
+          '历史记录跨越保留裁剪或基线切换边界，已自动刷新最新快照并保留覆盖提示。';
         set({
           backfillCursor: null,
           backfillTargetSeq: null,
@@ -539,7 +554,7 @@ export const useCockpit = create<CockpitState>((set, get) => ({
             cursorProjectId: effectiveProjectId,
             lastSeq: mergedBounds.maxSeq,
             hasMoreEvents: nextHasMore,
-            paginationNotice: '已因 reset_required 重同步快照基线',
+            paginationNotice: '已重新同步最新快照基线',
             resetNotice: notice,
             knownProjects: extractProjects(fresh, merged, state.knownProjects),
           }));
@@ -623,10 +638,10 @@ export const useCockpit = create<CockpitState>((set, get) => ({
           hasMoreEvents: nextHasMore,
           paginationSupported: true,
           paginationNotice: doneBackfill
-            ? `历史回补已闭合（共 ${merged.length} 条）`
+            ? `历史记录已补齐（共 ${merged.length} 条）`
             : nextPendingSeqHole
-              ? `已回补 ${addedCount} 条事件（共 ${merged.length} 条），待补齐 seq ${nextPendingSeqHole.fromSeq}..${nextPendingSeqHole.toSeq}`
-              : `已回补 ${addedCount} 条事件（共 ${merged.length} 条）`,
+              ? `已加载 ${addedCount} 条历史记录（共 ${merged.length} 条），仍有未加载区间`
+              : `已加载 ${addedCount} 条历史记录（共 ${merged.length} 条）`,
           knownProjects: extractProjects(latestSnap, merged, latestState.knownProjects),
         });
       } else {
@@ -670,7 +685,7 @@ export const useCockpit = create<CockpitState>((set, get) => ({
         set({
           paginationSupported: false,
           hasMoreEvents: false,
-          paginationNotice: '宿主当前未启用 events.page 分页接口，已回退为快照窗口模式',
+          paginationNotice: '当前宿主未启用历史分页，仅展示快照窗口记录',
         });
       } else {
         set({ paginationNotice: `分页请求提示：${errText}` });
@@ -698,9 +713,9 @@ export function connect(view: 'editor' | 'panel') {
   if (started) return;
   started = true;
   void useCockpit.getState().refresh();
-  if (window.orca) {
+  if (window.orca?.plugin) {
     const pulse = () =>
-      void window.orca?.plugin.request('ui.heartbeat', { view, active_task: false }).catch(() => {});
+      void window.orca?.plugin?.request('ui.heartbeat', { view, active_task: false }).catch(() => {});
     pulse();
     setInterval(pulse, 5000);
     window.orca.plugin.on('snapshot.changed', ({ version }) => {
