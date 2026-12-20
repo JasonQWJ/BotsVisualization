@@ -40,7 +40,18 @@ export function deduplicateLinks(links: readonly LinkRow[]): LinkRow[] {
     const entry = byTuple.get(k);
     if (!entry) {
       byTuple.set(k, {
-        row: { ...l },
+        row: {
+          link_id: l.link_id,
+          from_type: l.from_type,
+          from_id: l.from_id,
+          to_type: l.to_type,
+          to_id: l.to_id,
+          relation: l.relation,
+          evidence_ref: typeof l.evidence_ref === 'string' ? l.evidence_ref : null,
+          confidence: l.confidence,
+          valid_from: l.valid_from,
+          valid_to: typeof l.valid_to === 'string' ? l.valid_to : null,
+        },
         latestEvidenceAt: l.evidence_ref ? l.valid_from : '',
       });
       continue;

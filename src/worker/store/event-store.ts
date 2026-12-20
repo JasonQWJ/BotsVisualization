@@ -89,13 +89,46 @@ CREATE TABLE IF NOT EXISTS checkpoints_and_gaps(source_instance TEXT PRIMARY KEY
 CREATE TABLE IF NOT EXISTS baselines(baseline_id TEXT PRIMARY KEY,as_of_seq INTEGER NOT NULL,generated_at TEXT NOT NULL,state_hash TEXT NOT NULL,byte_length INTEGER NOT NULL,snapshot_json TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_baselines_seq ON baselines(as_of_seq DESC);`);
   }
+  private parseJsonRecord<T extends object>(raw: unknown): T {
+    try {
+      const parsed = JSON.parse(String(raw)) as unknown;
+      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as T;
+      }
+    } catch {}
+    return {} as T;
+  }
   private parseRow(r: Record<string, unknown>): EventRow {
+    const seqNum = Number(r.seq);
+    const out: EventRow = {
+      event_id: String(r.event_id),
+      source: String(r.source),
+      source_instance: String(r.source_instance),
+      source_key: String(r.source_key),
+      type: String(r.type),
+      source_time: typeof r.source_time === 'string' ? r.source_time : null,
+      observed_at: String(r.observed_at),
+      entity_json: this.parseJsonRecord<EventRow['entity_json']>(r.entity_json),
+      payload_redacted: this.parseJsonRecord<EventRow['payload_redacted']>(r.payload_redacted),
+      evidence_type: String(r.evidence_type) as EventRow['evidence_type'],
+      confidence: String(r.confidence) as EventRow['confidence'],
+      source_version: typeof r.source_version === 'string' ? r.source_version : null,
+    };
+    if (Number.isSafeInteger(seqNum)) out.seq = seqNum;
+    return out;
+  }
+  private parseCheckpointRow(r: Record<string, unknown>): CheckpointRow {
+    const gen = Number(r.generation);
     return {
-      ...r,
-      seq: Number(r.seq),
-      entity_json: JSON.parse(String(r.entity_json)),
-      payload_redacted: JSON.parse(String(r.payload_redacted)),
-    } as unknown as EventRow;
+      source_instance: String(r.source_instance),
+      generation: Number.isSafeInteger(gen) ? gen : 0,
+      cursor_json: this.parseJsonRecord<CheckpointRow['cursor_json']>(r.cursor_json),
+      last_state_hash: typeof r.last_state_hash === 'string' ? r.last_state_hash : null,
+      last_success_at: typeof r.last_success_at === 'string' ? r.last_success_at : null,
+      last_error_code: typeof r.last_error_code === 'string' ? r.last_error_code : null,
+      open_gap_since: typeof r.open_gap_since === 'string' ? r.open_gap_since : null,
+      gap_reason: typeof r.gap_reason === 'string' ? r.gap_reason : null,
+    };
   }
   bytes(): number { return [this.file,this.file+'-wal',this.file+'-shm'].reduce((sum,p)=>sum+(existsSync(p)?statSync(p).size:0),0); }
   private checkpointWal():void { try { this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {} }
@@ -295,7 +328,12 @@ CREATE INDEX IF NOT EXISTS idx_baselines_seq ON baselines(as_of_seq DESC);`);
       const reason =
         typeof payload.reason === 'string' && payload.reason.length > 0 ? payload.reason : 'unknown_gap';
       const from = typeof payload.from === 'string' ? payload.from : null;
-      const to = typeof payload.to === 'string' ? payload.to : row.observed_at;
+      const to =
+        typeof payload.to === 'string'
+          ? payload.to
+          : typeof row.observed_at === 'string'
+            ? row.observed_at
+            : null;
       const firstSeq =
         typeof payload.first_seq === 'number' && Number.isSafeInteger(payload.first_seq)
           ? payload.first_seq
@@ -521,8 +559,8 @@ ON CONFLICT(link_id) DO UPDATE SET
     const rows = this.db.prepare('SELECT * FROM links_or_bindings ORDER BY valid_from,link_id').all() as unknown as LinkRow[];
     return deduplicateLinks(rows);
   }
-  checkpoints():CheckpointRow[] { const rows=this.db.prepare('SELECT * FROM checkpoints_and_gaps').all() as Record<string,unknown>[];return rows.map(r=>({...r,cursor_json:JSON.parse(String(r.cursor_json))}) as unknown as CheckpointRow); }
-  checkpoint(source:string):CheckpointRow|null {const r=this.db.prepare('SELECT * FROM checkpoints_and_gaps WHERE source_instance=?').get(source) as Record<string,unknown>|undefined;return r?{...r,cursor_json:JSON.parse(String(r.cursor_json))} as unknown as CheckpointRow:null;}
+  checkpoints():CheckpointRow[] { const rows=this.db.prepare('SELECT * FROM checkpoints_and_gaps').all() as Record<string,unknown>[];return rows.map(r=>this.parseCheckpointRow(r)); }
+  checkpoint(source:string):CheckpointRow|null {const r=this.db.prepare('SELECT * FROM checkpoints_and_gaps WHERE source_instance=?').get(source) as Record<string,unknown>|undefined;return r?this.parseCheckpointRow(r):null;}
   recent(limit=100):EventRow[] {const rows=this.db.prepare('SELECT * FROM events ORDER BY seq DESC LIMIT ?').all(Math.min(20000,Math.max(1,limit))) as Record<string,unknown>[];return rows.reverse().map(r=>this.parseRow(r));}
   close(){this.db.close();}
 }

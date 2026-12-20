@@ -39,7 +39,10 @@ import {
 import { profileSignature, safeIdentifier, type Cursor } from './adapters/paged-sqlite';
 import { RecoveryGate } from './adapters/recovery-gate';
 import { project } from './domain/projection';
+import { toStrictJsonValue } from './domain/json-value';
 import { linkTupleKey } from './domain/links';
+
+export { toStrictJsonValue };
 import {
   SEATS,
   SNAPSHOT_LIMIT_BYTES,
@@ -149,7 +152,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 function publish(orca: Host) {
   version++;
   try {
-    void Promise.resolve(orca.panels.post('snapshot.changed', { version })).catch(() => {});
+    void Promise.resolve(orca.panels.post('snapshot.changed', toStrictJsonValue({ version }))).catch(() => {});
   } catch {}
 }
 
@@ -461,13 +464,13 @@ function fitSnapshotEvents(
       : null;
   };
 
-  const full: Snapshot = {
+  const full = toStrictJsonValue({
     ...projected,
     open_gaps: openGaps,
     next_cursor: encodeNextCursor(projected.events),
     has_more: initialHasMore,
     reset_required: resetRequired,
-  };
+  }) as unknown as Snapshot;
   if (Buffer.byteLength(JSON.stringify(full), 'utf8') <= SNAPSHOT_LIMIT_BYTES) {
     return assertSnapshotSize(full);
   }
@@ -501,13 +504,14 @@ function fitSnapshotEvents(
     const budget = Math.max(0, SNAPSHOT_LIMIT_BYTES - baseFullBytes);
     const keptEvents = packEvents(projected.events, keepMode, budget);
     const hasMore = keptEvents.length < projected.events.length ? true : initialHasMore;
-    return assertSnapshotSize({
+    const fitted = toStrictJsonValue({
       ...baseWithFullLinks,
       events: keptEvents,
       next_cursor: encodeNextCursor(keptEvents),
       has_more: hasMore,
       reset_required: resetRequired,
-    });
+    }) as unknown as Snapshot;
+    return assertSnapshotSize(fitted);
   }
 
   // Case B: links/unlinked/skeleton would overflow or starve events.
@@ -610,7 +614,7 @@ function fitSnapshotEvents(
   const keptUnlinked = packUnlinked(allUnlinked, keptEvents, unlinkedBudget);
   const hasMore = keptEvents.length < projected.events.length ? true : initialHasMore;
 
-  return assertSnapshotSize({
+  const fitted = toStrictJsonValue({
     ...skeleton,
     events: keptEvents,
     links: keptLinks,
@@ -618,7 +622,8 @@ function fitSnapshotEvents(
     next_cursor: encodeNextCursor(keptEvents),
     has_more: hasMore,
     reset_required: resetRequired,
-  });
+  }) as unknown as Snapshot;
+  return assertSnapshotSize(fitted);
 }
 
 export function buildSnapshot(
@@ -1188,12 +1193,15 @@ async function tick(orca: Host) {
   const bad = [...health.values()].some(x => x.state === 'degraded' || x.state === 'incompatible');
   try {
     if (orca.host.has('statusBar.update')) {
-      await orca.host.call('statusBar.update', {
-        id: 'collector',
-        text: bad ? '席位采集 · 异常' : '席位采集',
-        tone: bad ? 'warning' : 'neutral',
-        tooltip: bad ? '存在来源异常' : '查看采集状态',
-      });
+      await orca.host.call(
+        'statusBar.update',
+        toStrictJsonValue({
+          id: 'collector',
+          text: bad ? '席位采集 · 异常' : '席位采集',
+          tone: bad ? 'warning' : 'neutral',
+          tooltip: bad ? '存在来源异常' : '查看采集状态',
+        }),
+      );
     }
   } catch {}
   if (!stopping) timer = setTimeout(() => void tick(orca), delay);
@@ -1234,19 +1242,21 @@ export default async function activate(orca: Host) {
     store.append([event], { ...previous, last_success_at: t }, true);
   }
   const pagination = createEventPaginationService();
-  orca.panels.handle('snapshot.get', (input?: SnapshotRequest) => snapshot(input));
-  orca.panels.handle('events.page', (input?: EventsPageRequest) => pagination.readIpcPage(input));
+  orca.panels.handle('snapshot.get', (input?: SnapshotRequest) => toStrictJsonValue(snapshot(input)));
+  orca.panels.handle('events.page', (input?: EventsPageRequest) => toStrictJsonValue(pagination.readIpcPage(input)));
   orca.panels.handle('ui.heartbeat', (input: { view?: string }) => {
     if (input?.view === 'editor' || input?.view === 'panel') scheduler.heartbeat(input.view);
-    return { ok: true };
+    return toStrictJsonValue({ ok: true });
   });
-  orca.panels.handle('cockpit.open', () => ({
-    opened: false,
-    reason: '未申请 workspace:write。请在 Orca 中手动打开用户批准的 .seatview 锚点文件。',
-  }));
+  orca.panels.handle('cockpit.open', () =>
+    toStrictJsonValue({
+      opened: false,
+      reason: '未申请 workspace:write。请在 Orca 中手动打开用户批准的 .seatview 锚点文件。',
+    }),
+  );
   orca.commands.register('refresh', () => {
     publish(orca);
-    return { ok: true };
+    return toStrictJsonValue({ ok: true });
   });
   orca.events.on('agent.status.changed', p => {
     try {

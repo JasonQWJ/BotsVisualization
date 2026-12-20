@@ -331,6 +331,10 @@ export async function scanAgy(
         /^[\w.:-]{1,160}$/.test(row[flat.sessionColumn] as string)
           ? String(row[flat.sessionColumn])
           : undefined;
+      const rawCacheHitRate = denominator && read !== null ? read / denominator : null;
+      const rawSpeedTps = duration && output !== null ? output / (duration / 1000) : null;
+      const cacheHitRate = rawCacheHitRate !== null && Number.isFinite(rawCacheHitRate) ? rawCacheHitRate : null;
+      const speedTps = rawSpeedTps !== null && Number.isFinite(rawSpeedTps) ? rawSpeedTps : null;
       return {
         event_id: `agy:${id}`,
         source: 'agy',
@@ -346,9 +350,9 @@ export async function scanAgy(
           model,
           input_tokens: input,
           output_tokens: output,
-          cache_hit_rate: denominator && read !== null ? read / denominator : null,
+          cache_hit_rate: cacheHitRate,
           ttft_ms: ttft,
-          speed_tps: duration && output !== null ? output / (duration / 1000) : null,
+          speed_tps: speedTps,
           quota_fraction: null,
         },
         evidence_type: 'observed_snapshot',

@@ -524,20 +524,24 @@ export function parseAgyGenMetadata(blob: Uint8Array): ParsedGenMetadata | null 
     cacheReadTokens !== null ? cacheReadTokens : inputTokens !== null ? 0 : null;
   const cacheDenom =
     inputTokens !== null && effectiveCacheRead !== null ? inputTokens + effectiveCacheRead : null;
-  const cacheHitRate =
+  const rawCacheHitRate =
     cacheDenom !== null && cacheDenom > 0 && effectiveCacheRead !== null
       ? effectiveCacheRead / cacheDenom
       : null;
+  const cacheHitRate = rawCacheHitRate !== null && Number.isFinite(rawCacheHitRate) ? rawCacheHitRate : null;
 
-  const durationMs =
+  const rawDurationMs =
     ttftMs !== null && streamDurationMs !== null ? ttftMs + streamDurationMs : null;
+  const durationMs = rawDurationMs !== null && Number.isFinite(rawDurationMs) ? rawDurationMs : null;
 
   let tokensPerSec: number | null = null;
   if (outputTokens !== null && outputTokens > 0) {
     if (streamDurationMs !== null && streamDurationMs >= MIN_STREAM_SPEED_MS) {
-      tokensPerSec = outputTokens / (streamDurationMs / 1000);
+      const candidate = outputTokens / (streamDurationMs / 1000);
+      if (Number.isFinite(candidate)) tokensPerSec = candidate;
     } else if (durationMs !== null && durationMs >= MIN_STREAM_SPEED_MS) {
-      tokensPerSec = outputTokens / (durationMs / 1000);
+      const candidate = outputTokens / (durationMs / 1000);
+      if (Number.isFinite(candidate)) tokensPerSec = candidate;
     }
   }
 

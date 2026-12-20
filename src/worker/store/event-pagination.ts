@@ -4,6 +4,7 @@ import {
   type EventsPageRequest,
   type EventsPageResponse,
 } from '../../protocol';
+import { toStrictJsonValue } from '../domain/json-value';
 import type { EventStore } from './event-store';
 
 export interface EventPageRequest {
@@ -145,7 +146,7 @@ export function readIpcEventPage(store: EventStore, input?: EventsPageRequest): 
     if (response.reset_required) {
       response.next_cursor = null;
       response.last_seq = null;
-    } else if (tail?.seq !== undefined) {
+    } else if (typeof tail?.seq === 'number' && Number.isSafeInteger(tail.seq)) {
       response.last_seq = tail.seq;
       response.next_cursor = encodeEventCursor(tail.seq, decodedProject);
     } else {
@@ -155,7 +156,7 @@ export function readIpcEventPage(store: EventStore, input?: EventsPageRequest): 
     }
   }
 
-  return response;
+  return toStrictJsonValue(response) as unknown as EventsPageResponse;
 }
 
 /**

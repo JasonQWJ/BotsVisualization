@@ -2,6 +2,7 @@ import { lstat, realpath, stat } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import type { JsonValue } from '../../protocol';
 
 const execFileAsync = promisify(execFile);
 
@@ -114,21 +115,60 @@ export async function safeReadSqlitePath(
   return resolved;
 }
 
-export function redact(input: unknown, depth = 0): unknown {
+export function redact(input: unknown, depth = 0): JsonValue {
   if (depth > 12) return '[深度限制]';
-  if (typeof input === 'string') {
-    return input.slice(0, 4096).replace(SECRET_VALUE, (_m, a, b) => (a || b) + '[已脱敏]');
+  if (input === null) return null;
+  const t = typeof input;
+  if (t === 'boolean') return input as boolean;
+  if (t === 'number') {
+    return Number.isFinite(input as number) ? (Object.is(input, -0) ? 0 : (input as number)) : null;
   }
-  if (Array.isArray(input)) return input.slice(0, 100).map(v => redact(v, depth + 1));
-  if (input && typeof input === 'object') {
-    return Object.fromEntries(
-      Object.entries(input as Record<string, unknown>)
-        .slice(0, 100)
-        .map(([k, v]) => [k, SECRET_KEY.test(k) ? '[已脱敏]' : redact(v, depth + 1)]),
-    );
+  if (t === 'string') {
+    return (input as string).slice(0, 4096).replace(SECRET_VALUE, (_m, a, b) => (a || b) + '[已脱敏]');
   }
-  if (typeof input === 'number' && !Number.isFinite(input)) return null;
-  return input;
+  if (t !== 'object') return null;
+  if (Array.isArray(input)) {
+    const len = Math.min(input.length, 100);
+    const out: JsonValue[] = [];
+    for (let i = 0; i < len; i++) {
+      out.push(redact(input[i], depth + 1));
+    }
+    return out;
+  }
+  if (input instanceof Date) {
+    return Number.isFinite(input.getTime()) ? input.toISOString() : null;
+  }
+  const proto = Object.getPrototypeOf(input);
+  if (proto !== Object.prototype && proto !== null) return null;
+  const out: Record<string, JsonValue> = {};
+  for (const [k, v] of Object.entries(input as Record<string, unknown>).slice(0, 100)) {
+    if (SECRET_KEY.test(k)) {
+      if (k === '__proto__') {
+        Object.defineProperty(out, k, {
+          value: '[已脱敏]',
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      } else {
+        out[k] = '[已脱敏]';
+      }
+      continue;
+    }
+    if (v === undefined || typeof v === 'symbol' || typeof v === 'function') continue;
+    const clean = redact(v, depth + 1);
+    if (k === '__proto__') {
+      Object.defineProperty(out, k, {
+        value: clean,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    } else {
+      out[k] = clean;
+    }
+  }
+  return out;
 }
 
 // No generic command execution. Extend only after the exact local CLI behavior is verified.
