@@ -30,6 +30,7 @@ import { createSeatResolver } from './links';
 import { toStrictJsonValue } from './json-value';
 
 export interface ProjectionMetadata {
+  capturedAt?: string;
   projectNamesById?: Readonly<Record<string, string>>;
   projectNamesByWorkspaceId?: Readonly<Record<string, string>>;
   liveTaskTitlesBySessionId?: Readonly<Record<string, string>>;
@@ -40,6 +41,8 @@ export interface ProjectOptions {
   metadata?: ProjectionMetadata;
   usageEvents?: readonly EventRow[];
   timezone?: string;
+  isReplay?: boolean;
+  now?: string;
 }
 
 const roles = ['主秘书', '协调者', 'Worker A', 'Worker B', '只读盲审 QA', '侦察与限额替补'];
@@ -348,6 +351,25 @@ export function project(
 ): Snapshot {
   const metadata = options?.metadata;
   const timezone = resolveEffectiveTimeZone(options?.timezone);
+  const atMs = Date.parse(at);
+  let latestEventObservedAt: string | null = null;
+  for (const ev of events) {
+    if (latestEventObservedAt === null || ev.observed_at > latestEventObservedAt) {
+      latestEventObservedAt = ev.observed_at;
+    }
+  }
+  const capturedAtMs =
+    typeof metadata?.capturedAt === 'string' ? Date.parse(metadata.capturedAt) : Number.NaN;
+  const nowMs =
+    typeof options?.now === 'string' && Number.isFinite(Date.parse(options.now))
+      ? Date.parse(options.now)
+      : Date.now();
+  const isHistoricalReplay =
+    options?.isReplay === true ||
+    (latestEventObservedAt !== null && at < latestEventObservedAt) ||
+    (Number.isFinite(capturedAtMs) && Number.isFinite(atMs) && atMs < capturedAtMs - 1000) ||
+    (options?.isReplay === undefined && Number.isFinite(atMs) && nowMs - atMs > 5 * 60 * 1000);
+  const allowLiveTitles = !isHistoricalReplay;
 
   const filteredRaw = events
     .filter(e => {
@@ -437,7 +459,7 @@ export function project(
     event: EventRow,
     ent: Entities,
     payload: Record<string, JsonValue>,
-  ): string | null => {
+  ): { title: string | null; fromLive: boolean } => {
     const stripRe = event.type === 'handoff' || payload.table === 'messages';
     const direct =
       (typeof event.task_title === 'string'
@@ -446,20 +468,23 @@ export function project(
       (typeof payload.task_title === 'string'
         ? sanitizeDisplayText(payload.task_title, { stripReplyPrefix: stripRe })
         : null);
-    if (direct !== null) return direct;
+    if (direct !== null) return { title: direct, fromLive: false };
     if (ent.task_id && taskTitlesByTaskId.has(ent.task_id)) {
-      return taskTitlesByTaskId.get(ent.task_id)!;
+      return { title: taskTitlesByTaskId.get(ent.task_id)!, fromLive: false };
     }
     if (ent.item_id && taskTitlesByItemId.has(ent.item_id)) {
-      return taskTitlesByItemId.get(ent.item_id)!;
+      return { title: taskTitlesByItemId.get(ent.item_id)!, fromLive: false };
     }
     if (ent.dispatch_id && taskTitlesByDispatchId.has(ent.dispatch_id)) {
-      return taskTitlesByDispatchId.get(ent.dispatch_id)!;
+      return { title: taskTitlesByDispatchId.get(ent.dispatch_id)!, fromLive: false };
     }
-    const liveTitle =
-      sanitizeDisplayText(recordGet(metadata?.liveTaskTitlesBySessionId, ent.session_id)) ??
-      sanitizeDisplayText(recordGet(metadata?.liveTaskTitlesByTerminalId, payload.terminal_id));
-    return liveTitle;
+    if (allowLiveTitles && (event.source === 'orca_host' || event.type === 'session_observed')) {
+      const liveTitle =
+        sanitizeDisplayText(recordGet(metadata?.liveTaskTitlesBySessionId, ent.session_id)) ??
+        sanitizeDisplayText(recordGet(metadata?.liveTaskTitlesByTerminalId, payload.terminal_id));
+      if (liveTitle !== null) return { title: liveTitle, fromLive: true };
+    }
+    return { title: null, fromLive: false };
   };
 
   const seats: SeatView[] = SEATS.map((id, i) => ({
@@ -480,9 +505,9 @@ export function project(
     states: Map<string, SeatState>;
     lastAt: string;
     source: string;
-    liveTaskTitle: string | null;
     latestTaskTitle: string | null;
     latestSummary: string | null;
+    latestTitleFromMilestone: boolean;
     latestProjectName: string | null;
   };
 
@@ -500,7 +525,6 @@ export function project(
     at,
     timezone,
   );
-  const atMs = Date.parse(at);
   const sourcesById = new Map(sources.map(s => [s.id, s]));
   const projectedEvents: EventRow[] = [];
 
@@ -508,10 +532,10 @@ export function project(
     const rawEnt = rawEvent.entity_json ?? {};
     const rawPayload = rawEvent.payload_redacted ?? {};
     const resolvedProjectName = lookupProjectName(rawEvent, rawEnt, rawPayload);
-    const resolvedTaskTitle = lookupTaskTitle(rawEvent, rawEnt, rawPayload);
+    const resolvedTitleInfo = lookupTaskTitle(rawEvent, rawEnt, rawPayload);
     const e = sanitizeEventRow(rawEvent, {
       projectName: resolvedProjectName,
-      taskTitle: resolvedTaskTitle,
+      taskTitle: resolvedTitleInfo.title,
     });
     projectedEvents.push(e);
 
@@ -534,9 +558,9 @@ export function project(
           states: new Map(),
           lastAt: e.observed_at,
           source: e.source_instance,
-          liveTaskTitle: null,
           latestTaskTitle: null,
           latestSummary: null,
+          latestTitleFromMilestone: false,
           latestProjectName: null,
         };
         assigned.set(resolution.seat, a);
@@ -579,17 +603,16 @@ export function project(
       }
       if (ent.project_id) projSet.add(ent.project_id);
 
-      const sessionLiveTitle =
-        sanitizeDisplayText(recordGet(metadata?.liveTaskTitlesBySessionId, ent.session_id)) ??
-        sanitizeDisplayText(
-          recordGet(metadata?.liveTaskTitlesByTerminalId, e.payload_redacted.terminal_id),
-        );
-      if (sessionLiveTitle !== null) a.liveTaskTitle = sessionLiveTitle;
-      if (typeof e.task_title === 'string' && e.task_title.length > 0) {
-        a.latestTaskTitle = e.task_title;
-      }
-      if (typeof e.summary === 'string' && e.summary.length > 0) {
-        a.latestSummary = e.summary;
+      const hasSummary = typeof e.summary === 'string' && e.summary.length > 0;
+      const hasTitle = typeof e.task_title === 'string' && e.task_title.length > 0;
+      if (hasSummary) {
+        a.latestSummary = e.summary!;
+        if (hasTitle) {
+          a.latestTaskTitle = e.task_title!;
+          a.latestTitleFromMilestone = true;
+        }
+      } else if (hasTitle && !resolvedTitleInfo.fromLive && !a.latestTitleFromMilestone) {
+        a.latestTaskTitle = e.task_title!;
       }
       if (typeof e.project_name === 'string' && e.project_name.length > 0) {
         a.latestProjectName = e.project_name;
@@ -609,7 +632,7 @@ export function project(
       setNodeOptionalText(
         seatNode,
         a.latestProjectName,
-        a.liveTaskTitle ?? a.latestTaskTitle,
+        a.latestTaskTitle,
         a.latestSummary,
       );
       nodes.set(seatNodeId, seatNode);
@@ -707,10 +730,32 @@ export function project(
                   ? 'idle'
                   : 'unknown';
 
+    if (a.latestTaskTitle === null && allowLiveTitles) {
+      for (const [sid, st] of a.sessions) {
+        if (st !== 'working' && st !== 'waiting_human' && st !== 'blocked') continue;
+        const fallbackLive = sanitizeDisplayText(recordGet(metadata?.liveTaskTitlesBySessionId, sid));
+        if (fallbackLive !== null) {
+          a.latestTaskTitle = fallbackLive;
+          break;
+        }
+      }
+    }
     if (a.latestProjectName !== null) seat.project_name = a.latestProjectName;
-    const seatTitle = a.liveTaskTitle ?? a.latestTaskTitle;
-    if (seatTitle !== null) seat.task_title = seatTitle;
+    if (a.latestTaskTitle !== null) seat.task_title = a.latestTaskTitle;
     if (a.latestSummary !== null) seat.summary = a.latestSummary;
+
+    const finalSeatNode = nodes.get(`seat:${seat.id}`);
+    if (finalSeatNode) {
+      delete finalSeatNode.project_name;
+      delete finalSeatNode.task_title;
+      delete finalSeatNode.summary;
+      setNodeOptionalText(
+        finalSeatNode,
+        a.latestProjectName,
+        a.latestTaskTitle,
+        a.latestSummary,
+      );
+    }
   }
 
   const active = links.filter(l => l.valid_from <= at && (!l.valid_to || l.valid_to > at));

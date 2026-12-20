@@ -568,12 +568,12 @@ ON CONFLICT(link_id) DO UPDATE SET
     const safeLimit = Math.max(1, Math.min(10000, Math.floor(limit)));
     const rows = upToObservedAtIso
       ? (this.db
-          .prepare("SELECT * FROM events WHERE type = 'usage' AND source_time >= ? AND observed_at <= ? ORDER BY seq ASC LIMIT ?")
+          .prepare("SELECT * FROM events WHERE type = 'usage' AND source_time >= ? AND observed_at <= ? ORDER BY seq DESC LIMIT ?")
           .all(sinceIso, upToObservedAtIso, safeLimit) as Record<string, unknown>[])
       : (this.db
-          .prepare("SELECT * FROM events WHERE type = 'usage' AND source_time >= ? ORDER BY seq ASC LIMIT ?")
+          .prepare("SELECT * FROM events WHERE type = 'usage' AND source_time >= ? ORDER BY seq DESC LIMIT ?")
           .all(sinceIso, safeLimit) as Record<string, unknown>[]);
-    return rows.map(r => this.parseRow(r));
+    return rows.reverse().map(r => this.parseRow(r));
   }
   close(){this.db.close();}
 }

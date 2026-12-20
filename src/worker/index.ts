@@ -110,6 +110,7 @@ let lastHeartbeat = 0;
 let lastBaselineAt = 0;
 let lastBaselineSeq = -1;
 let lastHostMetadataAt = 0;
+let lastHostMetadataSig = '';
 let hostMetadataCache: HostMetadataSnapshot = {};
 let workspaceToProjectIdCache = new Map<string, string>();
 let version = 0;
@@ -804,8 +805,25 @@ function saveHeartbeat(force = false) {
 
 function clearHostMetadataCache() {
   lastHostMetadataAt = 0;
+  lastHostMetadataSig = '';
   hostMetadataCache = {};
   workspaceToProjectIdCache = new Map<string, string>();
+}
+
+function sortedEntries(map: Readonly<Record<string, string>> | undefined): [string, string][] {
+  if (!map) return [];
+  return Object.keys(map)
+    .sort()
+    .map(k => [k, map[k]]);
+}
+
+function hostMetadataSignature(meta: HostMetadataSnapshot): string {
+  return JSON.stringify([
+    sortedEntries(meta.projectNamesById),
+    sortedEntries(meta.projectNamesByWorkspaceId),
+    sortedEntries(meta.liveTaskTitlesBySessionId),
+    sortedEntries(meta.liveTaskTitlesByTerminalId),
+  ]);
 }
 
 function recordAgentsIntoMap(
@@ -852,17 +870,18 @@ function crossMapProfileProjectNames(
   }
 }
 
-async function refreshHostMetadata(orca: Host, force = false): Promise<void> {
+async function refreshHostMetadata(orca: Host, force = false): Promise<boolean> {
+  if (stopping) return false;
   const ts = Date.now();
   if (!force && lastHostMetadataAt > 0 && ts - lastHostMetadataAt < HOST_METADATA_REFRESH_MS) {
-    return;
+    return false;
   }
   const hasProjectList = orca.host.has('project.list');
   const hasWorkspaceList = orca.host.has('workspace.list');
   const hasAgentsList = orca.host.has('agents.list');
   if (!hasProjectList && !hasWorkspaceList && !hasAgentsList) {
     lastHostMetadataAt = ts;
-    return;
+    return false;
   }
   lastHostMetadataAt = ts;
 
@@ -876,6 +895,7 @@ async function refreshHostMetadata(orca: Host, force = false): Promise<void> {
   if (hasProjectList) {
     try {
       const raw = await orca.host.call('project.list', toStrictJsonValue({}));
+      if (stopping) return false;
       if (isPlainObject(raw) && Array.isArray(raw.projects)) {
         for (const proj of raw.projects) {
           if (!isPlainObject(proj)) continue;
@@ -884,12 +904,16 @@ async function refreshHostMetadata(orca: Host, force = false): Promise<void> {
           if (id && name) projectNamesById[id] = name;
         }
       }
-    } catch {}
+    } catch {
+      if (stopping) return false;
+    }
   }
 
   if (hasWorkspaceList) {
+    if (stopping) return false;
     try {
       const raw = await orca.host.call('workspace.list', toStrictJsonValue({ includeStatus: false }));
+      if (stopping) return false;
       if (isPlainObject(raw) && Array.isArray(raw.workspaces)) {
         for (const ws of raw.workspaces) {
           if (!isPlainObject(ws)) continue;
@@ -911,30 +935,41 @@ async function refreshHostMetadata(orca: Host, force = false): Promise<void> {
           }
         }
       }
-    } catch {}
+    } catch {
+      if (stopping) return false;
+    }
   }
 
   crossMapProfileProjectNames('orchestration', 'worktreeProjectMap', projectNamesById, projectNamesByWorkspaceId);
   crossMapProfileProjectNames('session_domain', 'workspaceProjectMap', projectNamesById, projectNamesByWorkspaceId);
 
   if (hasAgentsList) {
+    if (stopping) return false;
     try {
       const raw = await orca.host.call('agents.list', toStrictJsonValue({}));
+      if (stopping) return false;
       recordAgentsIntoMap(raw, liveTaskTitlesBySessionId, liveTaskTitlesByTerminalId);
-    } catch {}
+    } catch {
+      if (stopping) return false;
+    }
 
     const supportsWorkspaceAgents =
       orca.api.major > 1 || (orca.api.major === 1 && orca.api.minor >= 10);
     if (supportsWorkspaceAgents && workspaceIds.length > 0) {
       for (const wsId of workspaceIds) {
+        if (stopping) return false;
         try {
           const raw = await orca.host.call('agents.list', toStrictJsonValue({ workspaceId: wsId }));
+          if (stopping) return false;
           recordAgentsIntoMap(raw, liveTaskTitlesBySessionId, liveTaskTitlesByTerminalId);
-        } catch {}
+        } catch {
+          if (stopping) return false;
+        }
       }
     }
   }
 
+  if (stopping) return false;
   const nextMeta: HostMetadataSnapshot = {};
   if (Object.keys(projectNamesById).length > 0) nextMeta.projectNamesById = projectNamesById;
   if (Object.keys(projectNamesByWorkspaceId).length > 0) {
@@ -946,8 +981,13 @@ async function refreshHostMetadata(orca: Host, force = false): Promise<void> {
   if (Object.keys(liveTaskTitlesByTerminalId).length > 0) {
     nextMeta.liveTaskTitlesByTerminalId = liveTaskTitlesByTerminalId;
   }
+  const nextSig = hostMetadataSignature(nextMeta);
+  const changed = nextSig !== lastHostMetadataSig;
+  nextMeta.capturedAt = now();
   hostMetadataCache = nextMeta;
   workspaceToProjectIdCache = wsToProjId;
+  lastHostMetadataSig = nextSig;
+  return changed;
 }
 
 function recordHostEvent(orca: Host, p: Record<string, unknown>) {
@@ -1312,8 +1352,11 @@ async function tick(orca: Host) {
   try {
     saveHeartbeat();
     try {
-      await refreshHostMetadata(orca);
+      const metadataChanged = await refreshHostMetadata(orca);
+      if (stopping || !store) return;
+      if (metadataChanged) publish(orca);
     } catch {}
+    if (stopping || !store) return;
     if (m !== 'pause') {
       let policy: AgyRootsPolicy | null = null;
       let policyError = false;

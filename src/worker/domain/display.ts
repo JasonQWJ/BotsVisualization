@@ -20,20 +20,25 @@ const INLINE_SECRET_RE =
   /(bearer\s+)[A-Za-z0-9._~+\/-]+=*|((?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|passwd|secret|auth[_-]?token)\s*[:=]\s*)[^\s,;]+|\b(?:gh[opusr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]+)\b/gi;
 const PROJECT_SECRET_RE =
   /(?:bearer\s+|(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|passwd|secret|auth[_-]?token)\s*[:=]|gh[opusr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]+)/i;
+const MD_FILE_LINK_RE = /\[([^\]]+)\]\(\s*file:\/\/[^)]*\)/gi;
+const FILE_URI_RE = /file:\/\/[^\s,;:'")\]}>，；：）】]*/gi;
 const UNIX_ROOT_PATH_RE =
-  /(?<=^|[\s([{"'`:=,（【\u4e00-\u9fff])\/(?:Users|home|private|var|tmp|opt|etc|Applications|Volumes|Library|System)\/[^\s,;:'")\]}>，；：）】]*/g;
+  /\/+(?:Users|home|private|var|tmp|opt|etc|Applications|Volumes|Library|System)\/[^\s,;:'")\]}>，；：）】]*/g;
 const UNIX_MULTI_PATH_RE =
-  /(?<=^|[\s([{"'`:=,（【\u4e00-\u9fff])\/(?:[\w.-]+\/){2,}[\w.-]*/g;
+  /(^|[\s([{"'`:=,（【\u4e00-\u9fff])(\/+(?:[\w.-]+\/){2,}[\w.-]*)/g;
 const HOME_PATH_RE =
-  /(?<=^|[\s([{"'`:=,（【\u4e00-\u9fff])~\/[^\s,;:'")\]}>，；：）】]*/g;
-const WIN_PATH_RE = /[A-Za-z]:\\[^\s,;:'")\]}>，；：）】]+/g;
+  /(^|[\s([{"'`:=,\/（【\u4e00-\u9fff])(~\/[^\s,;:'")\]}>，；：）】]*)/g;
+const WIN_PATH_RE =
+  /(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s,;:'")\]}>，；：）】]+/g;
 const UUID_RE =
   /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
 const EXACT_UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PURE_HEX_HASH_RE = /^[0-9a-f]{16,}$/i;
 const ORCA_HANDLE_RE =
-  /\b(?:orca_session_id:[\w.:-]+|dispatch:[\w.:-]+|msg_[0-9a-f]{8,})\b/gi;
+  /(?<![A-Za-z0-9_])(?:orca_session_id:[\w.:-]*|dispatch:[\w.:-]+|msg_[0-9a-f]{8,})/gi;
+const PROJECT_REJECT_PREFIX_RE = /^(?:\/|~|[A-Za-z]:[\\/]|file:\/\/)/i;
+const TOKEN_BOUNDARY_RE = /[\s([{"'`=,（【\u4e00-\u9fff]/;
 const EMPTY_BRACKETS_RE = /\(\s*\)|\[\s*\]|（\s*）|【\s*】/g;
 const ORPHAN_EDGE_SEPS_RE = /^[\s·\-—–:：,;，；/\\|]+|[\s·\-—–:：,;，；/\\|]+$/g;
 const MULTI_SPACE_RE = /\s{2,}/g;
@@ -104,6 +109,42 @@ function capText(text: string, maxLen: number): string {
   return `${chars.slice(0, maxLen - 1).join('').trimEnd()}…`;
 }
 
+function tokenPrefixBefore(str: string, index: number): string {
+  let start = index;
+  while (start > 0 && !TOKEN_BOUNDARY_RE.test(str[start - 1])) {
+    start -= 1;
+  }
+  return str.slice(start, index);
+}
+
+function stripSensitiveLocationsAndIds(input: string): string {
+  let text = input
+    .replace(MD_FILE_LINK_RE, '$1')
+    .replace(FILE_URI_RE, ' ')
+    .replace(WIN_PATH_RE, ' ')
+    .replace(UNIX_ROOT_PATH_RE, (match, offset: number, source: string) => {
+      const prefix = tokenPrefixBefore(source, offset);
+      if (/^https?:\/\//i.test(prefix)) return match;
+      return ' ';
+    })
+    .replace(UNIX_MULTI_PATH_RE, (match, lead: string, _pathPart: string, offset: number, source: string) => {
+      const prefix = tokenPrefixBefore(source, offset + lead.length);
+      if (/^https?:$/i.test(prefix) || /^https?:\/\//i.test(prefix)) return match;
+      return `${lead} `;
+    })
+    .replace(HOME_PATH_RE, '$1 ')
+    .replace(ORCA_HANDLE_RE, ' ')
+    .replace(UUID_RE, ' ');
+
+  for (let i = 0; i < 3; i++) {
+    const collapsed = text.replace(EMPTY_BRACKETS_RE, ' ');
+    if (collapsed === text) break;
+    text = collapsed;
+  }
+
+  return text.replace(MULTI_SPACE_RE, ' ').replace(ORPHAN_EDGE_SEPS_RE, '').trim();
+}
+
 export function sanitizeDisplayText(
   raw: unknown,
   opts?: { stripReplyPrefix?: boolean; maxLen?: number },
@@ -129,21 +170,7 @@ export function sanitizeDisplayText(
     return '[已脱敏]';
   });
 
-  text = text
-    .replace(UNIX_ROOT_PATH_RE, ' ')
-    .replace(UNIX_MULTI_PATH_RE, ' ')
-    .replace(HOME_PATH_RE, ' ')
-    .replace(WIN_PATH_RE, ' ')
-    .replace(UUID_RE, ' ')
-    .replace(ORCA_HANDLE_RE, ' ');
-
-  for (let i = 0; i < 3; i++) {
-    const collapsed = text.replace(EMPTY_BRACKETS_RE, ' ');
-    if (collapsed === text) break;
-    text = collapsed;
-  }
-
-  text = text.replace(MULTI_SPACE_RE, ' ').replace(ORPHAN_EDGE_SEPS_RE, '').trim();
+  text = stripSensitiveLocationsAndIds(text);
   if (!text) return null;
 
   return capText(text, maxLen);
@@ -153,7 +180,7 @@ export function sanitizeProjectName(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const cleaned = raw.replace(CONTROL_CHAR_RE, ' ').replace(/\s+/g, ' ').trim();
   if (!cleaned) return null;
-  if (cleaned.startsWith('/') || cleaned.startsWith('~') || /^[A-Za-z]:\\/.test(cleaned)) {
+  if (PROJECT_REJECT_PREFIX_RE.test(cleaned)) {
     return null;
   }
   if (EXACT_UUID_RE.test(cleaned) || PURE_HEX_HASH_RE.test(cleaned)) {
@@ -162,7 +189,15 @@ export function sanitizeProjectName(raw: unknown): string | null {
   if (PROJECT_SECRET_RE.test(cleaned)) {
     return null;
   }
-  return capText(cleaned, MAX_PROJECT_NAME_LEN);
+  const scrubbed = stripSensitiveLocationsAndIds(cleaned);
+  if (!scrubbed) return null;
+  if (EXACT_UUID_RE.test(scrubbed) || PURE_HEX_HASH_RE.test(scrubbed)) {
+    return null;
+  }
+  if (PROJECT_SECRET_RE.test(scrubbed)) {
+    return null;
+  }
+  return capText(scrubbed, MAX_PROJECT_NAME_LEN);
 }
 
 function parseQaRound(value: unknown): 1 | 2 | null {
@@ -203,7 +238,6 @@ export function classifyEvent(
   }
 
   if (
-    (event.source === 'bot_items' && (status === 'waiting' || toStatus === 'waiting')) ||
     (event.source === 'orca_host' && state === 'waiting') ||
     (table === 'decision_gates' && state !== 'done')
   ) {

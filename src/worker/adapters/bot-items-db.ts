@@ -54,7 +54,7 @@ const STATUS_CANONICAL_MAP: Record<
   planned: { status: 'planned', eventType: 'item_status', state: 'idle' },
   working: { status: 'working', eventType: 'item_status', state: 'working' },
   in_progress: { status: 'working', eventType: 'item_status', state: 'working' },
-  waiting: { status: 'waiting', eventType: 'item_status', state: 'waiting' },
+  waiting: { status: 'waiting', eventType: 'item_status', state: 'idle' },
   needs_you: { status: 'needs_you', eventType: 'needs_you', state: 'waiting_human' },
   'needs-you': { status: 'needs_you', eventType: 'needs_you', state: 'waiting_human' },
   blocked: { status: 'blocked', eventType: 'item_status', state: 'blocked' },
@@ -478,18 +478,24 @@ export async function scanBotItems(
             table: 'item_events',
             item_event_kind: kind,
             ...(meta?.number !== null && meta?.number !== undefined ? { item_number: meta.number } : {}),
-            ...(transition.fromStatus ? { from_status: transition.fromStatus } : {}),
-            ...(transition.toStatus ? { to_status: transition.toStatus } : {}),
-            ...(kind === 'status' && toNorm ? { state: toNorm.state } : {}),
+            ...(kind === 'wait_ended'
+              ? { from_status: 'waiting', to_status: 'working', state: 'working' }
+              : {
+                  ...(transition.fromStatus ? { from_status: transition.fromStatus } : {}),
+                  ...(transition.toStatus ? { to_status: transition.toStatus } : {}),
+                  ...(kind === 'status' && toNorm ? { state: toNorm.state } : {}),
+                }),
             ...(taskTitle ? { task_title: taskTitle } : {}),
           };
 
           const eventType =
             kind === 'made'
               ? 'item_created'
-              : kind === 'status' && toNorm
-                ? toNorm.eventType
-                : 'item_event';
+              : kind === 'wait_ended'
+                ? 'item_status'
+                : kind === 'status' && toNorm
+                  ? toNorm.eventType
+                  : 'item_event';
 
           const rowLinks: LinkRow[] = [];
           appendBotSeatLinks(rowLinks, key, eventId, ownerBotId, seat);
