@@ -340,34 +340,24 @@ export function synthesizeUnloadedSeqGapEvents(
     };
   };
 
-  if (options?.isProjectScoped) {
-    if (options.pendingHole) {
-      const hole = options.pendingHole;
-      const uncovered = subtractCoveredSeqRanges(hole.fromSeq, hole.toSeq, covered);
-      for (const seg of uncovered) {
-        synthetic.push(makeHoleEvent(seg.fromSeq, seg.toSeq, hole.fromIso, hole.toIso));
-      }
-    }
-    return synthetic;
+  if (!options?.pendingHole) {
+    return [];
   }
-
-  const withSeq = ordered
-    .filter(
-      (e): e is EventRow & { seq: number } =>
-        typeof e.seq === 'number' && Number.isSafeInteger(e.seq) && e.seq > 0,
-    )
-    .sort((a, b) => a.seq - b.seq);
-
-  for (let i = 0; i < withSeq.length - 1; i++) {
-    const prev = withSeq[i];
-    const next = withSeq[i + 1];
-    if (prev.seq + 1 >= next.seq) continue;
-    const uncovered = subtractCoveredSeqRanges(prev.seq + 1, next.seq - 1, covered);
-    for (const seg of uncovered) {
-      synthetic.push(makeHoleEvent(seg.fromSeq, seg.toSeq, prev.observed_at, next.observed_at));
-    }
+  const hole = options.pendingHole;
+  const hasMilestoneInsideHole = ordered.some(
+    e =>
+      !isGapEvent(e) &&
+      typeof e.seq === 'number' &&
+      e.seq >= hole.fromSeq &&
+      e.seq <= hole.toSeq,
+  );
+  if (hasMilestoneInsideHole) {
+    return [];
   }
-
+  const uncovered = subtractCoveredSeqRanges(hole.fromSeq, hole.toSeq, covered);
+  for (const seg of uncovered) {
+    synthetic.push(makeHoleEvent(seg.fromSeq, seg.toSeq, hole.fromIso, hole.toIso));
+  }
   return synthetic;
 }
 
@@ -386,7 +376,9 @@ export function materializeOpenGapEvents(
     const toMs = parseFiniteTime(p.to);
     const reason = typeof p.reason === 'string' && p.reason.trim() ? p.reason.trim() : '';
     if (fromMs !== null && toMs !== null && reason) {
-      existingClosedSignatures.add(`${reason}|${fromMs}|${toMs}`);
+      const lo = Math.min(fromMs, toMs);
+      const hi = Math.max(fromMs, toMs);
+      existingClosedSignatures.add(`${reason}|${lo}|${hi}`);
     }
   }
 
@@ -400,12 +392,13 @@ export function materializeOpenGapEvents(
         : 'collector_unobserved';
     const parsedFrom = parseFiniteTime(gap.from);
     const parsedTo = parseFiniteTime(gap.to);
+    const isOpen = parsedTo === null;
     const effectiveToMs = parsedTo ?? fallbackMs ?? parsedFrom ?? Date.now();
     const effectiveFromMs = parsedFrom ?? effectiveToMs;
     const normalizedFromMs = Math.min(effectiveFromMs, effectiveToMs);
     const normalizedToMs = Math.max(effectiveFromMs, effectiveToMs);
 
-    if (parsedTo !== null && existingClosedSignatures.has(`${reason}|${normalizedFromMs}|${normalizedToMs}`)) {
+    if (!isOpen && existingClosedSignatures.has(`${reason}|${normalizedFromMs}|${normalizedToMs}`)) {
       return;
     }
 
@@ -422,7 +415,7 @@ export function materializeOpenGapEvents(
       from: effectiveFromIso,
       to: gap.to ?? null,
       effective_to: effectiveToIso,
-      open: true,
+      open: isOpen,
       reason,
     };
     if (typeof gap.first_seq === 'number' && Number.isFinite(gap.first_seq)) {
@@ -433,10 +426,10 @@ export function materializeOpenGapEvents(
     }
 
     result.push({
-      event_id: `open-gap:${idx}:${reason}:${effectiveFromIso}`,
+      event_id: `${isOpen ? 'open-gap' : 'closed-gap'}:${idx}:${reason}:${effectiveFromIso}`,
       source: 'observer',
       source_instance: sourceInstance,
-      source_key: 'open_gap',
+      source_key: isOpen ? 'open_gap' : 'closed_gap',
       type: 'gap',
       source_time: gap.from ?? null,
       observed_at: effectiveToIso,

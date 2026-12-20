@@ -1125,10 +1125,20 @@ export function App() {
                     暂不判断 <span>覆盖不足</span>
                   </>
                 ) : latestHandoff ? (
-                  <>
-                    {latestHandoff.fromLabel} → {latestHandoff.toLabel}{' '}
-                    {latestHandoff.timeLabel && <span>{latestHandoff.timeLabel}</span>}
-                  </>
+                  latestHandoff.fromSeat &&
+                  latestHandoff.toSeat &&
+                  latestHandoff.fromSeat !== latestHandoff.toSeat &&
+                  latestHandoff.fromLabel !== latestHandoff.toLabel ? (
+                    <>
+                      {latestHandoff.fromLabel} → {latestHandoff.toLabel}{' '}
+                      {latestHandoff.timeLabel && <span>{latestHandoff.timeLabel}</span>}
+                    </>
+                  ) : (
+                    <>
+                      {latestHandoff.fromLabel} · {latestHandoff.title}{' '}
+                      {latestHandoff.timeLabel && <span>{latestHandoff.timeLabel}</span>}
+                    </>
+                  )
                 ) : (
                   <>
                     暂无交接 <span>当前观测窗口</span>
@@ -1491,7 +1501,7 @@ export function App() {
                 <div className="attention-list">
                   {attentionItems.slice(0, 2).map(item => (
                     <div className="attention-item" key={item.id}>
-                      <div className="decision-name">{item.title}</div>
+                      <div className="decision-name" title={item.title}>{item.title}</div>
                       <p className="body-sub">{item.summary}</p>
                       <div className="action-row">
                         <button
@@ -1544,7 +1554,7 @@ export function App() {
                               : item.toLabel}
                           </span>
                         </div>
-                        <p className="handoff-content">{item.title}</p>
+                        <p className="handoff-content" title={item.title}>{item.title}</p>
                         {item.summary && <p className="handoff-sub">{item.summary}</p>}
                         <div className="handoff-foot">
                           <span className="quiet-label">{item.timeLabel}</span>

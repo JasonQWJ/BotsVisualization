@@ -352,7 +352,7 @@ dd {
 .main {
   max-width: 1620px;
   margin: 0 auto;
-  padding: 13px 24px 15px;
+  padding: 11px 24px 12px;
 }
 
 .intro {
@@ -1167,12 +1167,12 @@ dd {
 .aside {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   min-width: 0;
 }
 
 .aside-card {
-  padding: 12px 14px;
+  padding: 10px 13px;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -1187,6 +1187,7 @@ dd {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  flex-shrink: 0;
 }
 
 .aside-title {
@@ -1211,21 +1212,29 @@ dd {
 .attention-list {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  margin-top: 8px;
+  gap: 7px;
+  margin-top: 6px;
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .attention-item + .attention-item {
   border-top: 1px solid #252a36;
-  padding-top: 8px;
+  padding-top: 7px;
 }
 
 .decision-name {
-  font-size: 13.5px;
+  font-size: 13px;
   line-height: 1.35;
   font-weight: 650;
-  margin-bottom: 3px;
+  margin-bottom: 2px;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  text-overflow: ellipsis;
   overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .attention-item .body-sub {
@@ -1246,20 +1255,23 @@ dd {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-top: 6px;
+  margin-top: 4px;
   gap: 8px;
 }
 
 .handoff-list {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  margin: 8px 0 8px;
+  gap: 7px;
+  margin: 6px 0 6px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .handoff-entry + .handoff-entry {
   border-top: 1px solid #252a36;
-  padding-top: 8px;
+  padding-top: 7px;
 }
 
 .handoff-person {
@@ -1281,10 +1293,17 @@ dd {
 
 .handoff-content {
   font-size: 12.5px;
+  line-height: 1.35;
   font-weight: 550;
   color: #dde0e9;
-  margin-top: 4px;
+  margin-top: 3px;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
   overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .handoff-sub {
@@ -1294,7 +1313,7 @@ dd {
   line-height: 1.4;
   display: -webkit-box;
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
+  -webkit-line-clamp: 1;
   overflow: hidden;
 }
 
@@ -1302,7 +1321,7 @@ dd {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-top: 4px;
+  margin-top: 2px;
 }
 
 .side-metrics {
@@ -1312,8 +1331,9 @@ dd {
   justify-content: space-between;
   gap: 10px;
   border-top: 1px solid #2b2f3b;
-  padding-top: 10px;
+  padding-top: 8px;
   margin-bottom: 0;
+  flex-shrink: 0;
 }
 
 .side-metrics strong {
@@ -1342,8 +1362,8 @@ dd {
 
 /* Bottom Milestone Timeline */
 .timeline {
-  margin-top: 10px;
-  padding: 10px 16px 10px;
+  margin-top: 8px;
+  padding: 9px 16px 9px;
 }
 
 .timeline-head {
@@ -2366,6 +2386,30 @@ dialog.drawer-dialog::backdrop {
 }
 
 /* Responsive Editor breakpoints */
+@media (min-width: 900px) {
+  .content-grid > .surface {
+    min-height: 356px;
+  }
+
+  .aside {
+    height: 0;
+    min-height: 100%;
+    overflow: hidden;
+  }
+
+  .aside > .aside-card:first-child {
+    flex: 0 1 auto;
+    max-height: 46%;
+    overflow: hidden;
+  }
+
+  .aside-card.handoff {
+    flex: 1 1 0%;
+    min-height: 0;
+    overflow: hidden;
+  }
+}
+
 @media (max-width: 1279px) {
   .topbar {
     padding: 0 18px;

@@ -83,14 +83,17 @@ export function App() {
     [roleModels],
   );
 
-  const openGapCount = snapshot?.open_gaps?.length ?? 0;
-  const closedGapCount = useMemo(
-    () =>
-      (snapshot?.events ?? []).filter(
-        e => e.evidence_type === 'gap' || e.type === 'gap' || e.event_kind === 'gap',
-      ).length,
+  const openGapCount = useMemo(
+    () => (snapshot?.open_gaps ?? []).filter(g => !g.to).length,
     [snapshot],
   );
+  const closedGapCount = useMemo(() => {
+    const fromEvents = (snapshot?.events ?? []).filter(
+      e => e.evidence_type === 'gap' || e.type === 'gap' || e.event_kind === 'gap',
+    ).length;
+    const closedFromGaps = (snapshot?.open_gaps ?? []).filter(g => Boolean(g.to)).length;
+    return Math.max(fromEvents, closedFromGaps);
+  }, [snapshot]);
 
   const sourceHealthSummary = useMemo(() => {
     const sources = snapshot?.sources ?? [];

@@ -396,7 +396,7 @@ export function isExternalWaitingEvent(ev: EventRow): boolean {
     payload.item_status === 'waiting' ||
     ev.type === 'waiting' ||
     ev.event_label === '等待外部条件' ||
-    ev.event_kind === 'decision' ||
+    (payload.table === 'decision_gates' && payload.state !== 'done') ||
     (payload.has_wait_event === true && !terminalOrActive.has(statusStr))
   );
 }
@@ -960,32 +960,83 @@ export function buildRoleCardModels(params: {
           projectIds.length,
         );
 
+    const STALE_COMPLETED_SUMMARY_RE = /^(?:任务已完成|单据已完成|阶段完成|执行实例已完成|分派已完成)/;
+    const latestExternalWaitEvent =
+      effectiveState === 'waiting'
+        ? ([...seatEvents].reverse().find(e => {
+            if (!isExternalWaitingEvent(e)) return false;
+            const ent = e.entity_json;
+            const ek = ent.item_id ?? ent.session_id ?? ent.task_id ?? e.source_key;
+            return entityStates.get(ek) === 'waiting';
+          }) ?? [...seatEvents].reverse().find(e => isExternalWaitingEvent(e)))
+        : undefined;
+    const waitTaskNode = latestExternalWaitEvent
+      ? [...taskNodesById.values()].find(n => eventMatchesNodeId(latestExternalWaitEvent, n.id))
+      : undefined;
+
     const latestEventWithTitle = [...seatEvents]
       .reverse()
       .find(e => cleanHumanText(e.task_title, 110) !== null);
     const latestEventWithSummary = [...seatEvents]
       .reverse()
       .find(e => cleanHumanText(e.summary, 140) !== null);
+    const latestNonCompletedSummaryEvent = [...seatEvents]
+      .reverse()
+      .find(e => {
+        const s = cleanHumanText(e.summary, 140);
+        return s !== null && !STALE_COMPLETED_SUMMARY_RE.test(s);
+      });
     const latestTaskNode = [...seatEvents]
       .reverse()
       .map(e => [...taskNodesById.values()].find(n => eventMatchesNodeId(e, n.id)))
       .find(Boolean);
 
+    const waitTaskTitle =
+      cleanHumanText(latestExternalWaitEvent?.task_title, 110) ??
+      cleanHumanText(latestExternalWaitEvent?.payload_redacted?.task_title, 110) ??
+      cleanHumanText(waitTaskNode?.task_title, 110) ??
+      cleanHumanNodeLabel(waitTaskNode?.label, 'task');
+    const waitSummary =
+      cleanHumanText(latestExternalWaitEvent?.summary, 140) ??
+      cleanHumanText(waitTaskNode?.summary, 140) ??
+      (waitTaskTitle
+        ? `等待外部条件：${waitTaskTitle}`
+        : latestExternalWaitEvent
+          ? '当前正在等待外部条件推进。'
+          : null);
+
     const liveTaskTitle = !isReplay ? cleanHumanText(seatView.task_title, 110) : null;
     const explicitTaskTitle =
-      liveTaskTitle ??
-      cleanHumanText(latestEventWithTitle?.task_title, 110) ??
-      cleanHumanText(latestTaskNode?.task_title, 110) ??
-      cleanHumanNodeLabel(latestTaskNode?.label, 'task');
+      effectiveState === 'waiting' && rawSeatState !== 'waiting'
+        ? (waitTaskTitle ??
+          liveTaskTitle ??
+          cleanHumanText(latestEventWithTitle?.task_title, 110) ??
+          cleanHumanText(latestTaskNode?.task_title, 110) ??
+          cleanHumanNodeLabel(latestTaskNode?.label, 'task'))
+        : (liveTaskTitle ??
+          cleanHumanText(latestEventWithTitle?.task_title, 110) ??
+          cleanHumanText(latestTaskNode?.task_title, 110) ??
+          cleanHumanNodeLabel(latestTaskNode?.label, 'task'));
     const hasExplicitTask = explicitTaskTitle !== null;
     const taskTitle = explicitTaskTitle ?? fallbackTaskTitle(seatId, effectiveState, inReplayGap);
 
-    const liveSummary = !isReplay ? cleanHumanText(seatView.summary, 140) : null;
+    const rawLiveSummary = !isReplay ? cleanHumanText(seatView.summary, 140) : null;
+    const nonStaleLiveSummary =
+      rawLiveSummary && !STALE_COMPLETED_SUMMARY_RE.test(rawLiveSummary)
+        ? rawLiveSummary
+        : null;
     const summary =
-      liveSummary ??
-      cleanHumanText(latestEventWithSummary?.summary, 140) ??
-      cleanHumanText(latestTaskNode?.summary, 140) ??
-      null;
+      effectiveState === 'waiting'
+        ? (rawSeatState !== 'waiting'
+            ? (waitSummary ??
+              nonStaleLiveSummary ??
+              cleanHumanText(latestNonCompletedSummaryEvent?.summary, 140) ??
+              '当前正在等待外部条件推进。')
+            : (nonStaleLiveSummary ?? waitSummary ?? '当前正在等待外部条件推进。'))
+        : (rawLiveSummary ??
+          cleanHumanText(latestEventWithSummary?.summary, 140) ??
+          cleanHumanText(latestTaskNode?.summary, 140) ??
+          null);
 
     const liveProjectName = !isReplay ? cleanHumanText(seatView.project_name, 48) : null;
     let projectLabel: string | null = null;
@@ -1227,6 +1278,57 @@ export function buildProjectModels(params: {
   );
 }
 
+function resolveEntityEndpointSeat(
+  type: string,
+  id: string,
+  links: LinkRow[],
+  atIso: string,
+  cache: Map<string, { seat: SeatId | null; confidence: Confidence }>,
+): { seat: SeatId | null; confidence: Confidence } {
+  if (!type || !id) return { seat: null, confidence: 'unknown' };
+  if (type === 'seat' && isSeatId(id)) {
+    return { seat: id, confidence: 'exact' };
+  }
+  if (type !== 'session' && type !== 'bot') {
+    return { seat: null, confidence: 'unknown' };
+  }
+  const key = `${atIso}|${type}:${id}`;
+  const cached = cache.get(key);
+  if (cached) return cached;
+  const resolved = resolveSeat([{ type, id }], links, atIso);
+  const out = { seat: resolved.seat, confidence: resolved.confidence };
+  cache.set(key, out);
+  return out;
+}
+
+function resolveGraphNodeEndpointSeat(
+  nodeId: string,
+  nodeById: Map<string, GraphNode>,
+  links: LinkRow[],
+  atIso: string,
+  cache: Map<string, { seat: SeatId | null; confidence: Confidence }>,
+): { seat: SeatId | null; confidence: Confidence } {
+  const node = nodeById.get(nodeId);
+  if (node?.seat && isSeatId(node.seat)) {
+    return { seat: node.seat, confidence: 'exact' };
+  }
+  if (nodeId.startsWith('seat:')) {
+    const sid = nodeId.slice(5);
+    if (isSeatId(sid)) return { seat: sid, confidence: 'exact' };
+  }
+  if (nodeId.startsWith('item:')) {
+    const parts = nodeId.split(':');
+    if (parts.length >= 4) {
+      const entType = parts[2];
+      const entId = parts.slice(3).join(':');
+      if (entType === 'session' || entType === 'bot') {
+        return resolveEntityEndpointSeat(entType, entId, links, atIso, cache);
+      }
+    }
+  }
+  return { seat: null, confidence: 'unknown' };
+}
+
 export function buildPanoramaConnectors(params: {
   view: Snapshot;
   links: LinkRow[];
@@ -1245,6 +1347,7 @@ export function buildPanoramaConnectors(params: {
   );
   const eventById = new Map(view.events.map(e => [e.event_id, e]));
   const nodeById = new Map(view.nodes.map(n => [n.id, n]));
+  const endpointCache = new Map<string, { seat: SeatId | null; confidence: Confidence }>();
 
   // Map task/item/project entities to seats linked via active edges so task-mediated links draw cleanly.
   const entityToSeats = new Map<string, { seat: SeatId; link: LinkRow }[]>();
@@ -1256,101 +1359,144 @@ export function buildPanoramaConnectors(params: {
     }
   };
 
-  for (const l of activeLinks) {
-    if (l.from_type === 'seat' && isSeatId(l.from_id) && l.to_type !== 'seat') {
-      addEntitySeat(`${l.to_type}:${l.to_id}`, l.from_id, l);
-    }
-    if (l.to_type === 'seat' && isSeatId(l.to_id) && l.from_type !== 'seat') {
-      addEntitySeat(`${l.from_type}:${l.from_id}`, l.to_id, l);
-    }
-  }
-
   const connectors = new Map<string, PanoramaConnector>();
-  const upsertConnector = (conn: PanoramaConnector) => {
+  const connectorMeta = new Map<string, { hasEvent: boolean; sortIso: string }>();
+  const upsertConnector = (
+    conn: PanoramaConnector,
+    meta: { hasEvent: boolean; sortIso: string },
+  ) => {
     if (conn.fromSeat === conn.toSeat) return;
     if (!showInferred && conn.kind === 'inferred') return;
     const key = `${conn.fromSeat}->${conn.toSeat}`;
     const existing = connectors.get(key);
     if (!existing) {
       connectors.set(key, conn);
+      connectorMeta.set(key, meta);
       return;
     }
+    const prevMeta = connectorMeta.get(key) ?? { hasEvent: false, sortIso: '' };
     const rank = (k: PanoramaConnector['kind']) =>
       k === 'message' ? 3 : k === 'dependency' ? 2 : 1;
-    if (rank(conn.kind) > rank(existing.kind)) {
+    const newRank = rank(conn.kind);
+    const oldRank = rank(existing.kind);
+    if (
+      newRank > oldRank ||
+      (newRank === oldRank &&
+        ((meta.hasEvent && !prevMeta.hasEvent) ||
+          (meta.hasEvent === prevMeta.hasEvent && meta.sortIso >= prevMeta.sortIso)))
+    ) {
       connectors.set(key, conn);
+      connectorMeta.set(key, meta);
     }
   };
 
-  // 1. Direct seat -> seat links
+  // 1. Direct seat/session/bot -> seat/session/bot links (resolved via binding graph)
   for (const l of activeLinks) {
-    if (
-      l.from_type === 'seat' &&
-      l.to_type === 'seat' &&
-      isSeatId(l.from_id) &&
-      isSeatId(l.to_id)
-    ) {
-      const ev = l.evidence_ref ? eventById.get(l.evidence_ref) : undefined;
-      const isInferred = l.confidence !== 'exact' || !l.evidence_ref;
-      const kind: PanoramaConnector['kind'] = isInferred
-        ? 'inferred'
-        : l.relation === 'message'
-          ? 'message'
-          : 'dependency';
-      const fromMeta = SEAT_META[l.from_id];
-      const toMeta = SEAT_META[l.to_id];
-      const summary =
-        cleanHumanText(ev?.summary, 120) ??
-        cleanHumanText(ev?.event_label, 80) ??
-        (kind === 'inferred'
-          ? '两条记录存在关联线索，但尚无直接交接证据。'
-          : kind === 'message'
-            ? `${fromMeta.roleName} 向 ${toMeta.roleName} 发起已观测交接。`
-            : `${fromMeta.roleName} 与 ${toMeta.roleName} 存在确定依赖关系。`);
+    const fromRes = resolveEntityEndpointSeat(
+      l.from_type,
+      l.from_id,
+      links,
+      atIso,
+      endpointCache,
+    );
+    const toRes = resolveEntityEndpointSeat(
+      l.to_type,
+      l.to_id,
+      links,
+      atIso,
+      endpointCache,
+    );
+    if (fromRes.seat && !toRes.seat && l.to_type !== 'seat') {
+      addEntitySeat(`${l.to_type}:${l.to_id}`, fromRes.seat, l);
+    }
+    if (toRes.seat && !fromRes.seat && l.from_type !== 'seat') {
+      addEntitySeat(`${l.from_type}:${l.from_id}`, toRes.seat, l);
+    }
+    if (!fromRes.seat || !toRes.seat || fromRes.seat === toRes.seat) continue;
 
-      upsertConnector({
+    const ev = l.evidence_ref ? eventById.get(l.evidence_ref) : undefined;
+    const isInferred =
+      l.confidence !== 'exact' ||
+      !l.evidence_ref ||
+      fromRes.confidence !== 'exact' ||
+      toRes.confidence !== 'exact';
+    const kind: PanoramaConnector['kind'] = isInferred
+      ? 'inferred'
+      : l.relation === 'message'
+        ? 'message'
+        : 'dependency';
+    const fromMeta = SEAT_META[fromRes.seat];
+    const toMeta = SEAT_META[toRes.seat];
+    const summary =
+      cleanHumanText(ev?.summary, 120) ??
+      cleanHumanText(ev?.event_label, 80) ??
+      (kind === 'inferred'
+        ? '两条记录存在关联线索，但尚无直接交接证据。'
+        : kind === 'message'
+          ? `${fromMeta.roleName} 向 ${toMeta.roleName} 发起已观测交接。`
+          : `${fromMeta.roleName} 与 ${toMeta.roleName} 存在确定依赖关系。`);
+
+    upsertConnector(
+      {
         id: l.link_id,
-        fromSeat: l.from_id,
-        toSeat: l.to_id,
+        fromSeat: fromRes.seat,
+        toSeat: toRes.seat,
         kind,
         confidence: isInferred ? 'inferred' : 'exact',
         selectId: l.link_id,
         title: `${fromMeta.roleName} → ${toMeta.roleName}`,
         summary,
         timeLabel: formatClockTime(ev?.source_time ?? ev?.observed_at ?? l.valid_from),
-      });
-    }
+      },
+      { hasEvent: Boolean(ev), sortIso: ev?.observed_at ?? l.valid_from },
+    );
   }
 
-  // 2. Direct seat -> seat graph edges (in case snapshot.edges contains edges absent in links)
+  // 2. Graph edges (resolve seat nodes and item:*:session|bot:* nodes via binding graph)
   for (const e of view.edges) {
-    const fromNode = nodeById.get(e.from);
-    const toNode = nodeById.get(e.to);
-    const fromSeat =
-      fromNode?.seat ?? (e.from.startsWith('seat:') && isSeatId(e.from.slice(5)) ? (e.from.slice(5) as SeatId) : null);
-    const toSeat =
-      toNode?.seat ?? (e.to.startsWith('seat:') && isSeatId(e.to.slice(5)) ? (e.to.slice(5) as SeatId) : null);
-    if (!fromSeat || !toSeat) continue;
+    const fromRes = resolveGraphNodeEndpointSeat(
+      e.from,
+      nodeById,
+      links,
+      atIso,
+      endpointCache,
+    );
+    const toRes = resolveGraphNodeEndpointSeat(
+      e.to,
+      nodeById,
+      links,
+      atIso,
+      endpointCache,
+    );
+    if (!fromRes.seat || !toRes.seat || fromRes.seat === toRes.seat) continue;
     const ev = e.evidence_ref ? eventById.get(e.evidence_ref) : undefined;
-    const fromMeta = SEAT_META[fromSeat];
-    const toMeta = SEAT_META[toSeat];
-    const kind: PanoramaConnector['kind'] = e.kind === 'inferred' ? 'inferred' : e.kind;
-    upsertConnector({
-      id: e.id,
-      fromSeat,
-      toSeat,
-      kind,
-      confidence: e.confidence,
-      selectId: e.id,
-      title: `${fromMeta.roleName} → ${toMeta.roleName}`,
-      summary:
-        cleanHumanText(ev?.summary, 120) ??
-        cleanHumanText(ev?.event_label, 80) ??
-        (kind === 'inferred'
-          ? '推断协作关联，需在技术证据中核验。'
-          : `${fromMeta.roleName} 与 ${toMeta.roleName} 的已观测协作。`),
-      timeLabel: formatClockTime(ev?.source_time ?? ev?.observed_at),
-    });
+    const fromMeta = SEAT_META[fromRes.seat];
+    const toMeta = SEAT_META[toRes.seat];
+    const isInferred =
+      e.kind === 'inferred' ||
+      e.confidence !== 'exact' ||
+      fromRes.confidence !== 'exact' ||
+      toRes.confidence !== 'exact';
+    const kind: PanoramaConnector['kind'] = isInferred ? 'inferred' : e.kind;
+    upsertConnector(
+      {
+        id: e.id,
+        fromSeat: fromRes.seat,
+        toSeat: toRes.seat,
+        kind,
+        confidence: isInferred ? 'inferred' : e.confidence,
+        selectId: e.id,
+        title: `${fromMeta.roleName} → ${toMeta.roleName}`,
+        summary:
+          cleanHumanText(ev?.summary, 120) ??
+          cleanHumanText(ev?.event_label, 80) ??
+          (kind === 'inferred'
+            ? '推断协作关联，需在技术证据中核验。'
+            : `${fromMeta.roleName} 与 ${toMeta.roleName} 的已观测协作。`),
+        timeLabel: formatClockTime(ev?.source_time ?? ev?.observed_at),
+      },
+      { hasEvent: Boolean(ev), sortIso: ev?.observed_at ?? '' },
+    );
   }
 
   // 3. Task-mediated seat-to-seat collaboration (coordinator -> worker via shared task, worker-a || worker-b -> qa)
@@ -1382,21 +1528,24 @@ export function buildPanoramaConnectors(params: {
             ? 'message'
             : 'dependency';
         const linkId = b.link.link_id;
-        upsertConnector({
-          id: `via:${entityKey}:${a.seat}:${b.seat}`,
-          fromSeat: a.seat,
-          toSeat: b.seat,
-          kind,
-          confidence: inferred ? 'inferred' : 'exact',
-          selectId: linkId,
-          title: `${fromMeta.roleName} → ${toMeta.roleName}`,
-          summary:
-            cleanHumanText(ev?.summary, 120) ??
-            (inferred
-              ? '两条记录共享关联线索，但尚无直接交接证据。'
-              : '基于同一任务记录的协作依赖。'),
-          timeLabel: formatClockTime(ev?.source_time ?? ev?.observed_at ?? b.link.valid_from),
-        });
+        upsertConnector(
+          {
+            id: `via:${entityKey}:${a.seat}:${b.seat}`,
+            fromSeat: a.seat,
+            toSeat: b.seat,
+            kind,
+            confidence: inferred ? 'inferred' : 'exact',
+            selectId: linkId,
+            title: `${fromMeta.roleName} → ${toMeta.roleName}`,
+            summary:
+              cleanHumanText(ev?.summary, 120) ??
+              (inferred
+                ? '两条记录共享关联线索，但尚无直接交接证据。'
+                : '基于同一任务记录的协作依赖。'),
+            timeLabel: formatClockTime(ev?.source_time ?? ev?.observed_at ?? b.link.valid_from),
+          },
+          { hasEvent: Boolean(ev), sortIso: ev?.observed_at ?? b.link.valid_from },
+        );
       }
     }
   }
@@ -1577,9 +1726,40 @@ export function buildRecentHandoffs(params: {
   const { view, links, connectors, atIso, inReplayGap } = params;
   if (inReplayGap) return [];
 
-  const items: HandoffItem[] = [];
   const seenIds = new Set<string>();
   const resolveCache = new Map<string, SeatId | null>();
+  const endpointCache = new Map<string, { seat: SeatId | null; confidence: Confidence }>();
+
+  const linksByEvidenceRef = new Map<string, LinkRow[]>();
+  for (const l of links) {
+    if (
+      (l.relation !== 'message' && l.relation !== 'dependency') ||
+      l.confidence !== 'exact' ||
+      !l.evidence_ref ||
+      l.valid_from > atIso ||
+      (l.valid_to && l.valid_to <= atIso)
+    ) {
+      continue;
+    }
+    const list = linksByEvidenceRef.get(l.evidence_ref) ?? [];
+    list.push(l);
+    linksByEvidenceRef.set(l.evidence_ref, list);
+  }
+
+  const resolvePayloadPartySeat = (botId: unknown, sessionId: unknown): SeatId | null => {
+    const refs: { type: string; id: string }[] = [];
+    if (typeof botId === 'string' && botId.length > 0) refs.push({ type: 'bot', id: botId });
+    if (typeof sessionId === 'string' && sessionId.length > 0) {
+      refs.push({ type: 'session', id: sessionId });
+    }
+    if (refs.length === 0) return null;
+    const key = `${atIso}|party|${typeof botId === 'string' ? botId : ''}|${typeof sessionId === 'string' ? sessionId : ''}`;
+    const cached = resolveCache.get(key);
+    if (cached !== undefined) return cached;
+    const seat = resolveSeat(refs, links, atIso).seat;
+    resolveCache.set(key, seat);
+    return seat;
+  };
 
   // Prefer explicit handoff and qa_feedback events over plain assignments; never attribute inferred edges as handoff senders.
   const exactConnectors = connectors.filter(c => c.kind === 'message' || c.kind === 'dependency');
@@ -1597,20 +1777,66 @@ export function buildRecentHandoffs(params: {
   });
   const candidateEvents = primaryEvents.length > 0 ? primaryEvents : allRelevant;
 
+  const collected: HandoffItem[] = [];
   for (const ev of candidateEvents) {
-    if (items.length >= 4) break;
     const kind = classifyTimelineKind(ev);
-    const seatId = resolveEventSeat(ev, links, atIso, resolveCache);
-    const matchingConn = seatId
-      ? exactConnectors.find(c => c.toSeat === seatId) ??
-        exactConnectors.find(c => c.fromSeat === seatId)
-      : undefined;
+    let fromSeat: SeatId | null = null;
+    let toSeat: SeatId | null = null;
 
-    const fromSeat =
-      matchingConn?.fromSeat ?? (seatId && kind === 'assignment' ? 'coordinator' : seatId);
-    const toSeat = matchingConn?.toSeat ?? seatId;
+    // 1. Resolve direction from active exact message/dependency link referencing this event.
+    const evLinks = linksByEvidenceRef.get(ev.event_id) ?? [];
+    for (const l of evLinks) {
+      const fromRes = resolveEntityEndpointSeat(l.from_type, l.from_id, links, atIso, endpointCache);
+      const toRes = resolveEntityEndpointSeat(l.to_type, l.to_id, links, atIso, endpointCache);
+      if (fromRes.seat && toRes.seat && fromRes.seat !== toRes.seat) {
+        fromSeat = fromRes.seat;
+        toSeat = toRes.seat;
+        break;
+      }
+      if (!fromSeat && fromRes.seat) fromSeat = fromRes.seat;
+      if (!toSeat && toRes.seat) toSeat = toRes.seat;
+    }
+
+    // 2. Fill missing side from event payload sender/recipient fields when exact.
+    if (ev.confidence === 'exact') {
+      const p = ev.payload_redacted ?? {};
+      if (!fromSeat) fromSeat = resolvePayloadPartySeat(p.from_bot_id, p.from_session_id);
+      if (!toSeat) toSeat = resolvePayloadPartySeat(p.to_bot_id, p.to_session_id);
+    }
+
+    // 3. Fallback to event seat binding (never inventing a cross-seat self-loop).
+    const seatId = resolveEventSeat(ev, links, atIso, resolveCache);
+    if (!fromSeat && !toSeat && seatId) {
+      if (kind === 'assignment' && seatId !== 'coordinator') {
+        fromSeat = 'coordinator';
+        toSeat = seatId;
+      } else {
+        const exactConn = exactConnectors.find(c => c.selectId === ev.event_id);
+        if (exactConn) {
+          fromSeat = exactConn.fromSeat;
+          toSeat = exactConn.toSeat;
+        } else {
+          fromSeat = seatId;
+          toSeat = null;
+        }
+      }
+    } else if (fromSeat && !toSeat && seatId && seatId !== fromSeat) {
+      toSeat = seatId;
+    } else if (!fromSeat && toSeat && seatId && seatId !== toSeat) {
+      fromSeat = seatId;
+    }
+
+    // 4. Hard self-loop normalization: never allow X -> X.
+    if (fromSeat && toSeat && fromSeat === toSeat) {
+      toSeat = null;
+    }
+
     const fromLabel = fromSeat ? SEAT_META[fromSeat].roleName : '团队成员';
-    const toLabel = toSeat ? SEAT_META[toSeat].roleName : '协作成员';
+    const toLabel = toSeat
+      ? SEAT_META[toSeat].roleName
+      : fromSeat
+        ? SEAT_META[fromSeat].roleName
+        : '协作成员';
     const title =
       cleanHumanText(ev.event_label, 48) ??
       cleanHumanText(ev.task_title, 48) ??
@@ -1622,10 +1848,10 @@ export function buildRecentHandoffs(params: {
     const summary = cleanHumanText(ev.summary, 110);
 
     seenIds.add(ev.event_id);
-    items.push({
+    collected.push({
       id: ev.event_id,
-      fromSeat: fromSeat ?? null,
-      toSeat: toSeat ?? null,
+      fromSeat,
+      toSeat,
       fromLabel,
       toLabel,
       title,
@@ -1638,10 +1864,9 @@ export function buildRecentHandoffs(params: {
 
   // Also include observed message connectors whose backing event wasn't already listed.
   for (const conn of exactConnectors) {
-    if (items.length >= 4) break;
     if (conn.kind !== 'message') continue;
     if (seenIds.has(conn.selectId)) continue;
-    items.push({
+    collected.push({
       id: conn.id,
       fromSeat: conn.fromSeat,
       toSeat: conn.toSeat,
@@ -1655,5 +1880,12 @@ export function buildRecentHandoffs(params: {
     });
   }
 
-  return items;
+  // Prioritize genuine cross-seat handoffs (newest-first) before single-seat fallbacks.
+  const crossSeat = collected.filter(
+    item => item.fromSeat && item.toSeat && item.fromSeat !== item.toSeat,
+  );
+  const singleSeat = collected.filter(
+    item => !item.fromSeat || !item.toSeat || item.fromSeat === item.toSeat,
+  );
+  return [...crossSeat, ...singleSeat].slice(0, 4);
 }
