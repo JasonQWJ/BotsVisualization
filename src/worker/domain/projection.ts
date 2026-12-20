@@ -36,6 +36,8 @@ export interface ProjectionMetadata {
   projectNamesByWorkspaceId?: Readonly<Record<string, string>>;
   liveTaskTitlesBySessionId?: Readonly<Record<string, string>>;
   liveTaskTitlesByTerminalId?: Readonly<Record<string, string>>;
+  ignoredProjectIds?: readonly string[];
+  ignoredWorkspaceIds?: readonly string[];
 }
 
 export interface ProjectOptions {
@@ -138,8 +140,33 @@ function sanitizePlainRecord<T extends object>(value: unknown): T {
 
 function sanitizeEventRow(
   e: EventRow,
-  overrides?: { projectName?: string | null; taskTitle?: string | null },
+  overrides?: { projectName?: string | null; taskTitle?: string | null; stripProjectId?: boolean },
 ): EventRow {
+  const rawEntity = sanitizePlainRecord<Entities>(e.entity_json);
+  let entityJson: Entities = rawEntity;
+  if (overrides?.stripProjectId && Object.prototype.hasOwnProperty.call(rawEntity, 'project_id')) {
+    const copied: Entities = {};
+    for (const [k, v] of Object.entries(rawEntity)) {
+      if (k === 'project_id') continue;
+      (copied as Record<string, unknown>)[k] = v;
+    }
+    entityJson = copied;
+  }
+  const payloadRedacted = sanitizePlainRecord<Record<string, JsonValue>>(e.payload_redacted);
+  if (
+    e.source === 'bot_items' &&
+    !Object.prototype.hasOwnProperty.call(payloadRedacted, 'item_status')
+  ) {
+    const inferredItemStatus =
+      typeof payloadRedacted.status === 'string'
+        ? payloadRedacted.status
+        : typeof payloadRedacted.to_status === 'string'
+          ? payloadRedacted.to_status
+          : null;
+    if (inferredItemStatus && inferredItemStatus !== 'unknown') {
+      payloadRedacted.item_status = inferredItemStatus;
+    }
+  }
   const base: EventRow = {
     event_id: e.event_id,
     source: e.source,
@@ -148,8 +175,8 @@ function sanitizeEventRow(
     type: e.type,
     source_time: typeof e.source_time === 'string' ? e.source_time : null,
     observed_at: e.observed_at,
-    entity_json: sanitizePlainRecord<Entities>(e.entity_json),
-    payload_redacted: sanitizePlainRecord<Record<string, JsonValue>>(e.payload_redacted),
+    entity_json: entityJson,
+    payload_redacted: payloadRedacted,
     evidence_type: e.evidence_type,
     confidence: e.confidence,
     source_version: typeof e.source_version === 'string' ? e.source_version : null,
@@ -415,6 +442,75 @@ export function project(
             ),
         );
 
+  // Detect bot-home projects/workspaces from metadata and observed session records.
+  const botHomeProjectIds = new Set<string>(metadata?.ignoredProjectIds ?? []);
+  const botHomeWorkspaceIds = new Set<string>(metadata?.ignoredWorkspaceIds ?? []);
+  const botHomeSessions = new Set<string>();
+  const nonBotSessions = new Set<string>();
+  const botHomeDirNames = new Set<string>();
+  for (const e of filtered) {
+    if (e.source !== 'session_domain') continue;
+    const ent = e.entity_json ?? {};
+    const payload = e.payload_redacted ?? {};
+    if (payload.table !== 'agent_session_records') continue;
+    const sid = typeof ent.session_id === 'string' && ent.session_id.length > 0 ? ent.session_id : null;
+    const kind = payload.launch_dir_kind;
+    if (kind === 'canonical' || kind === 'variant') {
+      if (sid) botHomeSessions.add(sid);
+      if (typeof payload.launch_dir_key === 'string' && payload.launch_dir_key.length > 0) {
+        botHomeDirNames.add(payload.launch_dir_key.toLowerCase());
+      }
+    } else if (kind === 'unknown' && sid) {
+      nonBotSessions.add(sid);
+    }
+  }
+  const projWsStats = new Map<string, { botHits: number; nonBotHits: number; nonFolderHits: number }>();
+  const wsFolderStats = new Map<string, { botHits: number; nonBotHits: number }>();
+  for (const e of filtered) {
+    if (e.source !== 'session_domain') continue;
+    const ent = e.entity_json ?? {};
+    const payload = e.payload_redacted ?? {};
+    if (payload.table !== 'journal_chat_state') continue;
+    const sid = typeof ent.session_id === 'string' && ent.session_id.length > 0 ? ent.session_id : null;
+    const pid = typeof ent.project_id === 'string' && ent.project_id.length > 0 ? ent.project_id : null;
+    const wid = typeof payload.workspace_id === 'string' && payload.workspace_id.length > 0 ? payload.workspace_id : null;
+    if (payload.workspace_kind === 'bot_home') {
+      if (wid) botHomeWorkspaceIds.add(wid);
+      if (pid) botHomeProjectIds.add(pid);
+    }
+    const isBot = sid !== null && botHomeSessions.has(sid);
+    const isNonBot = sid !== null && nonBotSessions.has(sid);
+    if (pid) {
+      let s = projWsStats.get(pid);
+      if (!s) {
+        s = { botHits: 0, nonBotHits: 0, nonFolderHits: 0 };
+        projWsStats.set(pid, s);
+      }
+      if (!wid || !wid.startsWith('folder:')) s.nonFolderHits++;
+      if (isBot) s.botHits++;
+      else if (isNonBot) s.nonBotHits++;
+    }
+    if (wid && wid.startsWith('folder:')) {
+      let s = wsFolderStats.get(wid);
+      if (!s) {
+        s = { botHits: 0, nonBotHits: 0 };
+        wsFolderStats.set(wid, s);
+      }
+      if (isBot) s.botHits++;
+      else if (isNonBot) s.nonBotHits++;
+    }
+  }
+  for (const [pid, s] of projWsStats) {
+    if (s.botHits > 0 && s.nonBotHits === 0 && s.nonFolderHits === 0) {
+      botHomeProjectIds.add(pid);
+    }
+  }
+  for (const [wid, s] of wsFolderStats) {
+    if (s.botHits > 0 && s.nonBotHits === 0) {
+      botHomeWorkspaceIds.add(wid);
+    }
+  }
+
   // Pre-collect sanitized task/item/dispatch titles so related events inherit human-readable titles.
   const taskTitlesByTaskId = new Map<string, string>();
   const taskTitlesByItemId = new Map<string, string>();
@@ -442,6 +538,16 @@ export function project(
     ent: Entities,
     payload: Record<string, JsonValue>,
   ): string | null => {
+    if (ent.project_id && botHomeProjectIds.has(ent.project_id)) return null;
+    if (typeof payload.workspace_id === 'string' && botHomeWorkspaceIds.has(payload.workspace_id)) {
+      return null;
+    }
+    if (
+      typeof payload.workspace_list_id === 'string' &&
+      botHomeWorkspaceIds.has(payload.workspace_list_id)
+    ) {
+      return null;
+    }
     const candidates = [
       typeof event.project_name === 'string' ? event.project_name : null,
       typeof payload.project_name === 'string' ? payload.project_name : null,
@@ -449,9 +555,14 @@ export function project(
       recordGet(metadata?.projectNamesByWorkspaceId, payload.workspace_id),
       recordGet(metadata?.projectNamesByWorkspaceId, payload.workspace_list_id),
     ];
+    const isFolderOrWs =
+      (typeof ent.project_id === 'string' && ent.project_id.startsWith('ws-')) ||
+      (typeof payload.workspace_id === 'string' && payload.workspace_id.startsWith('folder:'));
     for (const c of candidates) {
       const clean = sanitizeProjectName(c);
-      if (clean !== null) return clean;
+      if (clean === null) continue;
+      if (isFolderOrWs && botHomeDirNames.has(clean.toLowerCase())) continue;
+      return clean;
     }
     return null;
   };
@@ -503,6 +614,7 @@ export function project(
   type Aggregate = {
     sessions: Map<string, SeatState>;
     needs: Set<string>;
+    externalWaiting: Map<string, { title: string | null; summary: string | null }>;
     states: Map<string, SeatState>;
     lastAt: string;
     source: string;
@@ -516,7 +628,9 @@ export function project(
   const latestUsage = new Map<string, { seat: SeatId; tokens: number }>();
   const nodes = new Map<string, GraphNode>();
   const edges: GraphEdge[] = [];
-  const unlinked: { event_id: string; reason: string }[] = [];
+  const eventUnlinkedMap = new Map<string, { event_id: string; reason: string }>();
+  const linkUnlinked: { event_id: string; reason: string }[] = [];
+  const linkUnlinkedSeen = new Set<string>();
   const itemIndex = new Map<string, Set<string>>();
   const seatProjectIds = new Map<SeatId, Set<string>>();
   const seatResolver = createSeatResolver(links, at);
@@ -532,11 +646,13 @@ export function project(
   for (const rawEvent of filtered) {
     const rawEnt = rawEvent.entity_json ?? {};
     const rawPayload = rawEvent.payload_redacted ?? {};
-    const resolvedProjectName = lookupProjectName(rawEvent, rawEnt, rawPayload);
+    const stripProjectId = Boolean(rawEnt.project_id && botHomeProjectIds.has(rawEnt.project_id));
+    const resolvedProjectName = stripProjectId ? null : lookupProjectName(rawEvent, rawEnt, rawPayload);
     const resolvedTitleInfo = lookupTaskTitle(rawEvent, rawEnt, rawPayload);
     const e = sanitizeEventRow(rawEvent, {
       projectName: resolvedProjectName,
       taskTitle: resolvedTitleInfo.title,
+      stripProjectId,
     });
     projectedEvents.push(e);
 
@@ -549,13 +665,26 @@ export function project(
       e.confidence === 'exact'
         ? seatResolver.resolve(refs, false)
         : { seat: null, confidence: 'unknown' as const, reason: '事件并非精确证据', evidence: [] };
-    if (!resolution.seat && e.type !== 'gap') unlinked.push({ event_id: e.event_id, reason: resolution.reason });
+    if (!resolution.seat && e.type !== 'gap') {
+      if (resolution.reason === '绑定冲突') {
+        eventUnlinkedMap.set(`conflict:${e.event_id}`, {
+          event_id: e.event_id,
+          reason: resolution.reason,
+        });
+      } else if (e.event_kind !== 'other') {
+        eventUnlinkedMap.set(`${e.source_instance}\0${e.source_key}\0${resolution.reason}`, {
+          event_id: e.event_id,
+          reason: resolution.reason,
+        });
+      }
+    }
     if (resolution.seat) {
       let a = assigned.get(resolution.seat);
       if (!a) {
         a = {
           sessions: new Map(),
           needs: new Set(),
+          externalWaiting: new Map(),
           states: new Map(),
           lastAt: e.observed_at,
           source: e.source_instance,
@@ -578,6 +707,22 @@ export function project(
       }
       if (e.type === 'needs_you' || state === 'waiting_human') a.needs.add(item);
       else if (state !== 'unknown') a.needs.delete(item);
+      const isExternalWaiting =
+        e.source === 'bot_items' &&
+        e.type !== 'needs_you' &&
+        state !== 'waiting_human' &&
+        (e.payload_redacted.status === 'waiting' ||
+          e.payload_redacted.to_status === 'waiting' ||
+          e.payload_redacted.item_status === 'waiting');
+      if (isExternalWaiting) {
+        a.externalWaiting.set(item, {
+          title: e.task_title ?? null,
+          summary: e.summary ?? null,
+        });
+        a.needs.delete(item);
+      } else if (state !== 'unknown') {
+        a.externalWaiting.delete(item);
+      }
       if (resolution.seat === 'qa' && e.type === 'qa_reject') {
         const round = e.payload_redacted.round;
         if (round === 1 || round === 2 || round === '1' || round === '2') {
@@ -741,11 +886,28 @@ export function project(
             ? 'blocked'
             : states.includes('working')
               ? 'working'
-              : states.includes('done')
-                ? 'done'
-                : states.includes('idle')
-                  ? 'idle'
-                  : 'unknown';
+              : a.externalWaiting.size > 0
+                ? 'idle'
+                : states.includes('done')
+                  ? 'done'
+                  : states.includes('idle')
+                    ? 'idle'
+                    : 'unknown';
+
+    if (
+      a.externalWaiting.size > 0 &&
+      seat.state === 'idle' &&
+      (a.latestSummaryKind === 'completed' || a.latestSummary === null)
+    ) {
+      const waitEntry = [...a.externalWaiting.values()].at(-1);
+      if (waitEntry?.summary) {
+        a.latestSummary = waitEntry.summary;
+        a.latestSummaryKind = 'decision';
+      }
+      if (waitEntry?.title) {
+        a.latestTaskTitle = waitEntry.title;
+      }
+    }
 
     if (
       allowLiveTitles &&
@@ -784,20 +946,45 @@ export function project(
   }
 
   const active = links.filter(l => l.valid_from <= at && (!l.valid_to || l.valid_to > at));
-  const idFor = (type: string, id: string): string | null => {
+  const projectedEventIds = new Set(projectedEvents.map(e => e.event_id));
+  const idFor = (type: string, id: string, allowSeatFallback = false): string | null => {
     if (type === 'project') return `project:${id}`;
     if (type === 'seat') return `seat:${id}`;
     const choices = itemIndex.get(`${type}:${id}`);
-    return choices?.size === 1 ? [...choices][0] : null;
+    if (!choices || choices.size === 0) {
+      if (allowSeatFallback && type === 'session') {
+        const resolved = seatResolver.resolve([{ type: 'session', id }], false);
+        if (resolved.seat && nodes.has(`seat:${resolved.seat}`)) {
+          return `seat:${resolved.seat}`;
+        }
+      }
+      return null;
+    }
+    if (choices.size === 1) return [...choices][0];
+    // Unscoped ('_') + a single real project is not a cross-project conflict;
+    // two or more distinct real projects remain ambiguous (null).
+    const scoped = [...choices].filter(nodeId => !nodeId.startsWith('item:_:'));
+    return scoped.length === 1 ? scoped[0] : null;
   };
   for (const l of active) {
     if (l.relation !== 'dependency' && l.relation !== 'message') continue;
-    const from = idFor(l.from_type, l.from_id);
-    const to = idFor(l.to_type, l.to_id);
+    const allowSeatFallback =
+      l.relation === 'message' &&
+      l.confidence === 'exact' &&
+      Boolean(l.evidence_ref && projectedEventIds.has(l.evidence_ref));
+    const from = idFor(l.from_type, l.from_id, allowSeatFallback);
+    const to = idFor(l.to_type, l.to_id, allowSeatFallback);
     if (!from || !to || !nodes.has(from) || !nodes.has(to)) {
-      if (l.evidence_ref) unlinked.push({ event_id: l.evidence_ref, reason: '关系端点缺失或跨项目存在歧义' });
+      if (l.evidence_ref && projectedEventIds.has(l.evidence_ref)) {
+        const k = `${l.evidence_ref}\0关系端点缺失或跨项目存在歧义`;
+        if (!linkUnlinkedSeen.has(k)) {
+          linkUnlinkedSeen.add(k);
+          linkUnlinked.push({ event_id: l.evidence_ref, reason: '关系端点缺失或跨项目存在歧义' });
+        }
+      }
       continue;
     }
+    if (from === to) continue;
     edges.push({
       id: l.link_id,
       from,
@@ -807,6 +994,7 @@ export function project(
       evidence_ref: typeof l.evidence_ref === 'string' ? l.evidence_ref : null,
     });
   }
+  const unlinked = [...eventUnlinkedMap.values(), ...linkUnlinked];
   const health: SourceHealth[] = sources.map(s => {
     const pollMs = typeof s.poll_ms === 'number' && Number.isFinite(s.poll_ms) ? s.poll_ms : 0;
     const lastSuccessAt = typeof s.last_success_at === 'string' ? s.last_success_at : null;

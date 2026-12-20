@@ -479,10 +479,10 @@ export async function scanBotItems(
             item_event_kind: kind,
             ...(meta?.number !== null && meta?.number !== undefined ? { item_number: meta.number } : {}),
             ...(kind === 'wait_ended'
-              ? { from_status: 'waiting', to_status: 'working', state: 'working' }
+              ? { from_status: 'waiting', to_status: 'working', item_status: 'working', state: 'working' }
               : {
                   ...(transition.fromStatus ? { from_status: transition.fromStatus } : {}),
-                  ...(transition.toStatus ? { to_status: transition.toStatus } : {}),
+                  ...(transition.toStatus ? { to_status: transition.toStatus, item_status: transition.toStatus } : {}),
                   ...(kind === 'status' && toNorm ? { state: toNorm.state } : {}),
                 }),
             ...(taskTitle ? { task_title: taskTitle } : {}),
@@ -622,6 +622,7 @@ export async function scanBotItems(
           const payload: Record<string, JsonValue> = {
             table: 'items',
             status,
+            ...(status !== 'unknown' ? { item_status: status } : {}),
             ...(norm ? { state: norm.state } : {}),
             ...(itemNumber !== null ? { item_number: itemNumber } : {}),
             ...(version !== null ? { version } : {}),
