@@ -461,7 +461,7 @@ export const useCockpit = create<CockpitState>((set, get) => ({
       set({
         paginationSupported: false,
         hasMoreEvents: false,
-        paginationNotice: '当前为演示/离线快照模式，服务端 events.page 未连接',
+        paginationNotice: '当前为演示或离线快照模式，仅展示当前窗口记录',
       });
       return;
     }
@@ -558,7 +558,7 @@ export const useCockpit = create<CockpitState>((set, get) => ({
             resetNotice: notice,
             knownProjects: extractProjects(fresh, merged, state.knownProjects),
           }));
-        } catch (refreshErr) {
+        } catch {
           set(state => {
             const merged = state.snapshot
               ? mergeEventRows(state.snapshot.events, pageEvents)
@@ -573,7 +573,7 @@ export const useCockpit = create<CockpitState>((set, get) => ({
               backfillComplete: preCovered,
               backfillTargetSeq: preCovered ? null : mergedBounds.minSeq,
               hasMoreEvents: nextHasMore,
-              paginationNotice: `基线刷新失败：${String(refreshErr)}`,
+              paginationNotice: '最新快照同步未完成，请稍后点击刷新重试',
               resetNotice: notice,
             };
           });
@@ -688,7 +688,7 @@ export const useCockpit = create<CockpitState>((set, get) => ({
           paginationNotice: '当前宿主未启用历史分页，仅展示快照窗口记录',
         });
       } else {
-        set({ paginationNotice: `分页请求提示：${errText}` });
+        set({ paginationNotice: '暂时无法加载更多记录，请稍后重试' });
       }
     } finally {
       set({ loadingMore: false });

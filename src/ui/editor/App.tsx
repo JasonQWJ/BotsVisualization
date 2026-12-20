@@ -22,6 +22,7 @@ import {
   buildProjectNameMap,
   buildRecentHandoffs,
   buildRoleCardModels,
+  cleanHumanNodeLabel,
   cleanHumanText,
   classifyTimelineKind,
   computeConnectedPath,
@@ -143,6 +144,7 @@ export function App() {
   const sheetRef = useRef<HTMLDivElement | null>(null);
   const pressedOutsideRef = useRef(false);
   const prevSelectedRef = useRef<string | null>(null);
+  const pendingDrawerTabRef = useRef<DrawerTabMode | null>(null);
   const drawerTabRefs = useRef<Record<DrawerTabMode, HTMLButtonElement | null>>({
     overview: null,
     evidence: null,
@@ -493,10 +495,14 @@ export function App() {
     if (!dialog) return;
     const wasSelected = prevSelectedRef.current;
     prevSelectedRef.current = selected;
+    const requestedTab = pendingDrawerTabRef.current;
+    pendingDrawerTabRef.current = null;
 
     if (selected !== null) {
-      // Reset to human-readable overview tab when newly opening drawer from closed state.
-      if (wasSelected === null) {
+      if (requestedTab !== null) {
+        setDrawerTab(requestedTab);
+      } else if (wasSelected === null) {
+        // Reset to human-readable overview tab when newly opening drawer from closed state.
         setDrawerTab('overview');
       }
       if (!dialog.open) {
@@ -506,10 +512,31 @@ export function App() {
           dialog.setAttribute('open', '');
         }
       }
-    } else if (dialog.open) {
-      dialog.close();
+    } else {
+      if (dialog.open) {
+        dialog.close();
+      }
+      setDrawerTab('overview');
     }
   }, [selected]);
+
+  const openSelection = useCallback(
+    (id: string, initialTab?: DrawerTabMode) => {
+      if (initialTab) {
+        if (id !== selected) {
+          pendingDrawerTabRef.current = initialTab;
+        }
+        setDrawerTab(initialTab);
+      } else {
+        pendingDrawerTabRef.current = null;
+        if (selected === null) {
+          setDrawerTab('overview');
+        }
+      }
+      setSelected(id);
+    },
+    [selected, setSelected],
+  );
 
   // Inspector / Drawer subject & 4-stage evidence chain
   const subject = useMemo(
@@ -647,7 +674,10 @@ export function App() {
         timeText: selectedConnector.timeLabel || null,
       };
     }
-    if (selectedRole && (!found || selected === selectedRole.selectId || selected?.startsWith('seat:'))) {
+    if (
+      selectedRole &&
+      (node?.kind === 'seat' || selected === selectedRole.selectId || selected?.startsWith('seat:'))
+    ) {
       return {
         eyebrow: '团队角色',
         title: `${selectedRole.meta.roleName} · ${selectedRole.id}`,
@@ -689,12 +719,15 @@ export function App() {
         gap: '覆盖缺口',
         other: '观测记录',
       };
-      const pid = evidence.entity_json.project_id;
+      const pid = evidence.entity_json.project_id ?? node?.project_id;
       const pName =
         cleanHumanText(evidence.project_name, 48) ??
+        cleanHumanText(node?.project_name, 48) ??
         (pid ? projectNameMap.get(pid) ?? '未命名项目' : null);
       const rawTitle =
         cleanHumanText(evidence.task_title, 60) ??
+        cleanHumanText(node?.task_title, 60) ??
+        (node?.kind === 'task' ? cleanHumanNodeLabel(node.label, 'task') : null) ??
         cleanHumanText(evidence.event_label, 48) ??
         selectedRole?.taskTitle ??
         kindEyebrow[kind] ??
@@ -715,6 +748,7 @@ export function App() {
         title: rawTitle,
         lead:
           cleanHumanText(evidence.summary, 140) ??
+          cleanHumanText(node?.summary, 140) ??
           selectedRole?.summary ??
           '已记录此条协作状态变化，完整原始字段与关联链可在「技术证据」查看。',
         body: selectedRole
@@ -743,7 +777,7 @@ export function App() {
     primaryGap,
     selectedConnector,
     selectedRole,
-    found,
+    node,
     selected,
     notOccurredYet,
     futureObservedAt,
@@ -1524,10 +1558,7 @@ export function App() {
                   <button
                     type="button"
                     className="quiet-link"
-                    onClick={() => {
-                      setDrawerTab('evidence');
-                      setSelected(displayView.unlinked![0].event_id);
-                    }}
+                    onClick={() => openSelection(displayView.unlinked![0].event_id, 'evidence')}
                   >
                     未归属记录 {unlinkedCount} 条
                   </button>
