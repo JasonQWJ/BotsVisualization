@@ -55,6 +55,7 @@ export class EventStore {
   private readonly quota: Quota;
   private readonly baselineQuota: BaselineQuota;
   private pendingGap: string | null = null;
+  private botHomeProjCache: { maxSeq: number | null; ids: string[] } | null = null;
   private readonly gapFile: string;
   private markGap(): void {
     if (this.pendingGap) return;
@@ -143,7 +144,7 @@ CREATE INDEX IF NOT EXISTS idx_events_type_source_time ON events(type, source_ti
       // Gap and deletion are one transaction: a crash cannot erase history without recording it.
       const payload=JSON.stringify({reason:'retention_trim',from:rows[0].observed_at,to:rows.at(-1)!.observed_at,first_seq:rows[0].seq,last_seq:rows.at(-1)!.seq});
       this.db.prepare(`INSERT INTO events(event_id,source,source_instance,source_key,type,source_time,observed_at,entity_json,payload_redacted,evidence_type,confidence,source_version) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`).run(`gap:retention:${randomUUID()}`,'observer','retention','retention','gap',null,now,'{}',payload,'gap','unknown',null);
-      this.db.exec('COMMIT'); return rows.length;
+      this.db.exec('COMMIT'); this.botHomeProjCache = null; return rows.length;
     } catch(e) { this.db.exec('ROLLBACK'); throw e; }
   }
   maintain(now=Date.now()):{bytes:number;mode:'normal'|'limited'|'paused'} {
@@ -385,7 +386,7 @@ ON CONFLICT(link_id) DO UPDATE SET
       }
       const cp=checkpoint;
       this.db.prepare(`INSERT INTO checkpoints_and_gaps(source_instance,generation,cursor_json,last_state_hash,last_success_at,last_error_code,open_gap_since,gap_reason) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(source_instance) DO UPDATE SET generation=excluded.generation,cursor_json=excluded.cursor_json,last_state_hash=excluded.last_state_hash,last_success_at=excluded.last_success_at,last_error_code=excluded.last_error_code,open_gap_since=excluded.open_gap_since,gap_reason=excluded.gap_reason`).run(cp.source_instance,cp.generation,JSON.stringify(cp.cursor_json),cp.last_state_hash,cp.last_success_at,cp.last_error_code,cp.open_gap_since,cp.gap_reason);
-      this.db.exec('COMMIT'); if(this.pendingGap){try{unlinkSync(this.gapFile);}catch{ /* duplicate-safe marker will replay */ } this.pendingGap=null;} return {inserted,mode:status.mode};
+      this.db.exec('COMMIT'); this.botHomeProjCache = null; if(this.pendingGap){try{unlinkSync(this.gapFile);}catch{ /* duplicate-safe marker will replay */ } this.pendingGap=null;} return {inserted,mode:status.mode};
     } catch(e) { this.db.exec('ROLLBACK'); throw e; }
   }
   seqBounds(): { minSeq: number | null; maxSeq: number | null; prunedThroughSeq: number } {
@@ -564,6 +565,76 @@ ON CONFLICT(link_id) DO UPDATE SET
   checkpoints():CheckpointRow[] { const rows=this.db.prepare('SELECT * FROM checkpoints_and_gaps').all() as Record<string,unknown>[];return rows.map(r=>this.parseCheckpointRow(r)); }
   checkpoint(source:string):CheckpointRow|null {const r=this.db.prepare('SELECT * FROM checkpoints_and_gaps WHERE source_instance=?').get(source) as Record<string,unknown>|undefined;return r?this.parseCheckpointRow(r):null;}
   recent(limit=100):EventRow[] {const rows=this.db.prepare('SELECT * FROM events ORDER BY seq DESC LIMIT ?').all(Math.min(20000,Math.max(1,limit))) as Record<string,unknown>[];return rows.reverse().map(r=>this.parseRow(r));}
+  recentMilestones(limit = 600, projectId?: string): EventRow[] {
+    const safeLimit = Math.min(2000, Math.max(1, Math.floor(limit)));
+    let rows: Record<string, unknown>[];
+    if (projectId !== undefined) {
+      if (!SAFE_PROJECT_RE.test(projectId)) {
+        throw new Error('无效项目筛选标识');
+      }
+      rows = this.db
+        .prepare(
+          "SELECT * FROM events WHERE type NOT IN ('journal_event', 'usage', 'session_observed', 'agent_status') AND (json_extract(entity_json, '$.project_id') = ? OR type = 'gap') ORDER BY seq DESC LIMIT ?",
+        )
+        .all(projectId, safeLimit) as Record<string, unknown>[];
+    } else {
+      rows = this.db
+        .prepare(
+          "SELECT * FROM events WHERE type NOT IN ('journal_event', 'usage', 'session_observed', 'agent_status') ORDER BY seq DESC LIMIT ?",
+        )
+        .all(safeLimit) as Record<string, unknown>[];
+    }
+    return rows.reverse().map(r => this.parseRow(r));
+  }
+  botHomeProjectIds(): string[] {
+    const row = this.db.prepare('SELECT MAX(seq) AS max_seq FROM events').get() as { max_seq: number | null };
+    const maxSeq = row.max_seq === null || row.max_seq === undefined ? null : Number(row.max_seq);
+    if (this.botHomeProjCache && this.botHomeProjCache.maxSeq === maxSeq) {
+      return [...this.botHomeProjCache.ids];
+    }
+    const obsRows = this.db
+      .prepare("SELECT entity_json, payload_redacted FROM events WHERE source = 'session_domain' AND type = 'session_observed'")
+      .all() as { entity_json: unknown; payload_redacted: unknown }[];
+    const botHomeSessions = new Set<string>();
+    const nonBotSessions = new Set<string>();
+    const journalRows: { pid: string; sid: string | null; wid: string | null }[] = [];
+    for (const r of obsRows) {
+      const ent = this.parseJsonRecord<Record<string, unknown>>(r.entity_json);
+      const payload = this.parseJsonRecord<Record<string, unknown>>(r.payload_redacted);
+      const table = payload.table;
+      const sid = typeof ent.session_id === 'string' && ent.session_id.length > 0 ? ent.session_id : null;
+      if (table === 'agent_session_records' && sid) {
+        const kind = payload.launch_dir_kind;
+        if (kind === 'canonical' || kind === 'variant') botHomeSessions.add(sid);
+        else if (kind === 'unknown') nonBotSessions.add(sid);
+      } else if (table === 'journal_chat_state') {
+        const pid = typeof ent.project_id === 'string' && ent.project_id.length > 0 ? ent.project_id : null;
+        if (!pid) continue;
+        const wid = typeof payload.workspace_id === 'string' && payload.workspace_id.length > 0 ? payload.workspace_id : null;
+        journalRows.push({ pid, sid, wid });
+      }
+    }
+    const stats = new Map<string, { botHits: number; nonBotHits: number; nonFolderHits: number }>();
+    for (const jr of journalRows) {
+      let s = stats.get(jr.pid);
+      if (!s) {
+        s = { botHits: 0, nonBotHits: 0, nonFolderHits: 0 };
+        stats.set(jr.pid, s);
+      }
+      if (!jr.wid || !jr.wid.startsWith('folder:')) s.nonFolderHits++;
+      if (jr.sid && botHomeSessions.has(jr.sid)) s.botHits++;
+      else if (jr.sid && nonBotSessions.has(jr.sid)) s.nonBotHits++;
+    }
+    const ids: string[] = [];
+    for (const [pid, s] of stats) {
+      if (s.botHits > 0 && s.nonBotHits === 0 && s.nonFolderHits === 0) {
+        ids.push(pid);
+      }
+    }
+    ids.sort();
+    this.botHomeProjCache = { maxSeq, ids };
+    return [...ids];
+  }
   usageEventsSince(sinceIso:string, upToObservedAtIso?:string, limit=5000):EventRow[] {
     const safeLimit = Math.max(1, Math.min(10000, Math.floor(limit)));
     const rows = upToObservedAtIso

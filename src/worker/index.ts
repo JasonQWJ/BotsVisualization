@@ -98,6 +98,11 @@ const SNAPSHOT_PAGE_MARGIN_BYTES = 32 * 1024;
 const MIN_EVENTS_BUDGET_BYTES = 128 * 1024;
 const MAX_UNLINKED_BUDGET_BYTES = 16 * 1024;
 const IDENTITY_DENY_RE = /(?:account|keychain|credential|oauth|auth)/i;
+const BOT_HOME_PATH_RE = /(?:^|[\\/])\.orca[\\/]bots(?:[\\/]|$)/i;
+const BOT_HOMES_ROOT = join(homedir(), '.orca', 'bots')
+  .replace(/\\/g, '/')
+  .replace(/\/+$/, '')
+  .toLowerCase();
 const SEAT_SET = new Set<string>(SEATS);
 const ORCH_TABLE_SET = new Set<string>(ORCA_ORCHESTRATION_TABLES);
 const BOT_ITEMS_TABLE_SET = new Set<string>(ORCA_BOT_ITEMS_TABLES);
@@ -410,19 +415,9 @@ function packEvents(
   budgetBytes: number,
 ): EventRow[] {
   if (events.length === 0 || budgetBytes <= 0) return [];
-  const kept: EventRow[] = [];
-  let usedBytes = 0;
-  if (keepMode === 'tail') {
-    for (let i = events.length - 1; i >= 0; i--) {
-      const ev = events[i];
-      const evBytes = Buffer.byteLength(JSON.stringify(ev), 'utf8');
-      const next = kept.length === 0 ? evBytes : usedBytes + 1 + evBytes;
-      if (next > budgetBytes) break;
-      kept.push(ev);
-      usedBytes = next;
-    }
-    kept.reverse();
-  } else {
+  if (keepMode === 'head') {
+    const kept: EventRow[] = [];
+    let usedBytes = 0;
     for (let i = 0; i < events.length; i++) {
       const ev = events[i];
       const evBytes = Buffer.byteLength(JSON.stringify(ev), 'utf8');
@@ -431,8 +426,69 @@ function packEvents(
       kept.push(ev);
       usedBytes = next;
     }
+    return kept;
   }
-  return kept;
+
+  const byteLens = new Array<number>(events.length);
+  let totalBytes = 0;
+  for (let i = 0; i < events.length; i++) {
+    const b = Buffer.byteLength(JSON.stringify(events[i]), 'utf8');
+    byteLens[i] = b;
+    totalBytes += i === 0 ? b : 1 + b;
+  }
+  if (totalBytes <= budgetBytes) {
+    return [...events];
+  }
+
+  const selected = new Set<number>();
+  let usedBytes = 0;
+  const trySelect = (idx: number, capBytes: number): boolean => {
+    if (selected.has(idx)) return true;
+    const evBytes = byteLens[idx];
+    const next = selected.size === 0 ? evBytes : usedBytes + 1 + evBytes;
+    if (next > capBytes) return false;
+    selected.add(idx);
+    usedBytes = next;
+    return true;
+  };
+
+  // Pass 0: always anchor the newest event so next_cursor tracks the true tail seq.
+  trySelect(events.length - 1, budgetBytes);
+
+  // Pass 1a: retain newest handoff & QA feedback milestones (up to 25% of budget).
+  const cap1a = Math.max(usedBytes, Math.floor(budgetBytes * 0.25));
+  for (let i = events.length - 1; i >= 0; i--) {
+    const kind = events[i].event_kind;
+    if (kind === 'handoff' || kind === 'qa_feedback') {
+      trySelect(i, cap1a);
+    }
+  }
+
+  // Pass 1b: retain newest decision, blocked, and gap milestones (up to 45% of budget).
+  const cap1b = Math.max(usedBytes, Math.floor(budgetBytes * 0.45));
+  for (let i = events.length - 1; i >= 0; i--) {
+    const kind = events[i].event_kind;
+    if (kind === 'decision' || kind === 'blocked' || kind === 'gap') {
+      trySelect(i, cap1b);
+    }
+  }
+
+  // Pass 2: retain remaining classified milestones (up to 70% of budget).
+  const cap2 = Math.max(usedBytes, Math.floor(budgetBytes * 0.7));
+  for (let i = events.length - 1; i >= 0; i--) {
+    const kind = events[i].event_kind;
+    if (kind !== undefined && kind !== 'other') {
+      trySelect(i, cap2);
+    }
+  }
+
+  // Pass 3: fill remaining budget with the newest contiguous tail.
+  for (let i = events.length - 1; i >= 0; i--) {
+    if (selected.has(i)) continue;
+    if (!trySelect(i, budgetBytes)) break;
+  }
+
+  return [...selected].sort((a, b) => a - b).map(i => events[i]);
 }
 
 function packUnlinked(
@@ -642,6 +698,40 @@ function fitSnapshotEvents(
   return assertSnapshotSize(fitted);
 }
 
+function loadDefaultWindowEvents(
+  eventStore: EventStore,
+  projectFilter: string | null,
+): { events: EventRow[]; rawRecent: EventRow[] } {
+  const rawRecent = eventStore.recent(1500);
+  const filteredRecent = projectFilter
+    ? rawRecent.filter(e => e.entity_json.project_id === projectFilter || e.type === 'gap')
+    : rawRecent;
+  const milestones = eventStore.recentMilestones(600, projectFilter ?? undefined);
+  const mergedMap = new Map<string, EventRow>();
+  for (const e of milestones) mergedMap.set(e.event_id, e);
+  for (const e of filteredRecent) mergedMap.set(e.event_id, e);
+  const events = [...mergedMap.values()].sort(
+    (a, b) =>
+      (a.seq ?? 0) - (b.seq ?? 0) ||
+      (a.observed_at < b.observed_at ? -1 : a.observed_at > b.observed_at ? 1 : 0),
+  );
+  return { events, rawRecent };
+}
+
+function mergeIgnoredProjectMetadata(
+  baseMetadata: HostMetadataSnapshot | undefined,
+  eventStore: EventStore | null,
+): HostMetadataSnapshot | undefined {
+  if (!eventStore) return baseMetadata;
+  const storeIgnored = eventStore.botHomeProjectIds();
+  if (storeIgnored.length === 0) return baseMetadata;
+  const merged = new Set<string>([...(baseMetadata?.ignoredProjectIds ?? []), ...storeIgnored]);
+  return {
+    ...(baseMetadata ?? {}),
+    ignoredProjectIds: [...merged].sort(),
+  };
+}
+
 export function buildSnapshot(
   eventStore: EventStore | null,
   sources: SourceHealth[],
@@ -666,8 +756,9 @@ export function buildSnapshot(
     eventStore && Number.isFinite(atMs)
       ? eventStore.usageEventsSince(new Date(atMs - USAGE_LOOKBACK_MS).toISOString(), at)
       : undefined;
+  const effectiveMetadata = mergeIgnoredProjectMetadata(options?.metadata, eventStore);
   const projectOptions = {
-    metadata: options?.metadata,
+    metadata: effectiveMetadata,
     usageEvents,
     timezone: options?.timezone,
   };
@@ -704,20 +795,19 @@ export function buildSnapshot(
     );
   }
 
-  const rawEvents = eventStore?.recent(1500) ?? [];
-  const events = projectFilter
-    ? rawEvents.filter(e => e.entity_json.project_id === projectFilter || e.type === 'gap')
-    : rawEvents;
+  const { events, rawRecent } = eventStore
+    ? loadDefaultWindowEvents(eventStore, projectFilter)
+    : { events: [], rawRecent: [] };
   const scopedLinks = projectFilter
     ? scopeLinksForProject(links, events, projectFilter)
     : links;
   const projected = project(events, scopedLinks, sources, at, snapshotVersion, projectOptions);
   const bounds = eventStore?.seqBounds() ?? { minSeq: null, maxSeq: null, prunedThroughSeq: 0 };
   const truncatedByRecentCap =
-    rawEvents.length === 1500 &&
+    rawRecent.length === 1500 &&
     bounds.minSeq !== null &&
-    (rawEvents[0]?.seq ?? 0) > bounds.minSeq;
-  const lastEventSeq = rawEvents.at(-1)?.seq ?? null;
+    (rawRecent[0]?.seq ?? 0) > bounds.minSeq;
+  const lastEventSeq = rawRecent.at(-1)?.seq ?? events.at(-1)?.seq ?? null;
   const tailSeq = lastEventSeq ?? bounds.maxSeq;
 
   return fitSnapshotEvents(
@@ -747,7 +837,7 @@ export function saveCompactBaseline(
   if (maxSeq === null) {
     return { saved: false, baseline_id: null, byte_length: 0, pruned: 0, mode: 'normal', as_of_seq: null };
   }
-  const rawEvents = eventStore.recent(1500);
+  const { events: rawEvents } = loadDefaultWindowEvents(eventStore, null);
   const links = eventStore.links();
   const openGaps = eventStore.openGaps();
   const atMs = Date.parse(at);
@@ -755,7 +845,7 @@ export function saveCompactBaseline(
     ? eventStore.usageEventsSince(new Date(atMs - USAGE_LOOKBACK_MS).toISOString(), at)
     : undefined;
   const projected = project(rawEvents, links, sources, at, snapshotVersion, {
-    metadata: hostMetadataCache,
+    metadata: mergeIgnoredProjectMetadata(hostMetadataCache, eventStore),
     usageEvents,
   });
   const compact = {
@@ -823,7 +913,64 @@ function hostMetadataSignature(meta: HostMetadataSnapshot): string {
     sortedEntries(meta.projectNamesByWorkspaceId),
     sortedEntries(meta.liveTaskTitlesBySessionId),
     sortedEntries(meta.liveTaskTitlesByTerminalId),
+    meta.ignoredProjectIds ?? [],
+    meta.ignoredWorkspaceIds ?? [],
   ]);
+}
+
+function isBotHomePath(rawPath: unknown): boolean {
+  if (typeof rawPath !== 'string' || rawPath.length === 0) return false;
+  if (BOT_HOME_PATH_RE.test(rawPath)) return true;
+  const normalized = rawPath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  return normalized === BOT_HOMES_ROOT || normalized.startsWith(`${BOT_HOMES_ROOT}/`);
+}
+
+function loadConfiguredBotDirNames(): Set<string> {
+  const names = new Set<string>();
+  const addMapKeys = (source: 'session_domain' | 'orchestration' | 'bot_items', key: string) => {
+    try {
+      const cfg = readConfig(source);
+      const map = cfg?.[key];
+      if (!isPlainObject(map)) return;
+      for (const k of Object.keys(map)) {
+        const lower = k.trim().toLowerCase();
+        if (lower) names.add(lower);
+      }
+    } catch {
+      // Missing or invalid profile config never blocks host metadata refresh.
+    }
+  };
+  addMapKeys('session_domain', 'launchDirSeatMap');
+  addMapKeys('orchestration', 'botSeatMap');
+  addMapKeys('bot_items', 'botSeatMap');
+  return names;
+}
+
+function isBotHomeFolderName(name: string, configuredBotNames: ReadonlySet<string>): boolean {
+  const lower = name.trim().toLowerCase();
+  if (!lower) return false;
+  if (configuredBotNames.has(lower)) return true;
+  for (const key of configuredBotNames) {
+    if (lower.startsWith(`${key}-`) || lower.startsWith(`${key}_`)) return true;
+  }
+  return false;
+}
+
+function isBotHomeEntry(
+  entry: Record<string, unknown>,
+  configuredBotNames: ReadonlySet<string>,
+): boolean {
+  if (isBotHomePath(entry.path)) return true;
+  const isFolder =
+    entry.kind === 'folder' || (typeof entry.id === 'string' && entry.id.startsWith('folder:'));
+  if (!isFolder || configuredBotNames.size === 0) return false;
+  if (typeof entry.name === 'string' && isBotHomeFolderName(entry.name, configuredBotNames)) {
+    return true;
+  }
+  if (typeof entry.project === 'string' && isBotHomeFolderName(entry.project, configuredBotNames)) {
+    return true;
+  }
+  return false;
 }
 
 function recordAgentsIntoMap(
@@ -850,6 +997,8 @@ function crossMapProfileProjectNames(
   mapKey: 'worktreeProjectMap' | 'workspaceProjectMap',
   projectNamesById: Record<string, string>,
   projectNamesByWorkspaceId: Record<string, string>,
+  botHomeProjectIds: Set<string>,
+  botHomeWorkspaceIds: ReadonlySet<string>,
 ): void {
   try {
     const cfg = readConfig(source);
@@ -857,12 +1006,20 @@ function crossMapProfileProjectNames(
     if (!isPlainObject(rawMap)) return;
     for (const [wsOrWorktreeId, logicalProjectId] of Object.entries(rawMap)) {
       if (typeof logicalProjectId !== 'string' || !SAFE_TEXT_RE.test(logicalProjectId)) continue;
+      const prefix = wsOrWorktreeId.includes('::')
+        ? wsOrWorktreeId.slice(0, wsOrWorktreeId.indexOf('::'))
+        : null;
+      if (
+        botHomeWorkspaceIds.has(wsOrWorktreeId) ||
+        (prefix !== null && botHomeWorkspaceIds.has(prefix))
+      ) {
+        botHomeProjectIds.add(logicalProjectId);
+        continue;
+      }
       if (Object.prototype.hasOwnProperty.call(projectNamesById, logicalProjectId)) continue;
       const candidate =
         projectNamesByWorkspaceId[wsOrWorktreeId] ??
-        (wsOrWorktreeId.includes('::')
-          ? projectNamesByWorkspaceId[wsOrWorktreeId.slice(0, wsOrWorktreeId.indexOf('::'))]
-          : undefined);
+        (prefix !== null ? projectNamesByWorkspaceId[prefix] : undefined);
       if (candidate) projectNamesById[logicalProjectId] = candidate;
     }
   } catch {
@@ -889,6 +1046,9 @@ async function refreshHostMetadata(orca: Host, force = false): Promise<boolean> 
   const projectNamesByWorkspaceId: Record<string, string> = {};
   const liveTaskTitlesBySessionId: Record<string, string> = {};
   const liveTaskTitlesByTerminalId: Record<string, string> = {};
+  const botHomeProjectIds = new Set<string>();
+  const botHomeWorkspaceIds = new Set<string>();
+  const configuredBotNames = loadConfiguredBotDirNames();
   const wsToProjId = new Map<string, string>();
   const workspaceIds: string[] = [];
 
@@ -900,6 +1060,10 @@ async function refreshHostMetadata(orca: Host, force = false): Promise<boolean> 
         for (const proj of raw.projects) {
           if (!isPlainObject(proj)) continue;
           const id = safeText(proj.id);
+          if (isBotHomeEntry(proj, configuredBotNames)) {
+            if (id) botHomeProjectIds.add(id);
+            continue;
+          }
           const name = sanitizeProjectName(proj.name);
           if (id && name) projectNamesById[id] = name;
         }
@@ -919,9 +1083,15 @@ async function refreshHostMetadata(orca: Host, force = false): Promise<boolean> 
           if (!isPlainObject(ws)) continue;
           const wsId = safeText(ws.id);
           const projId = safeText(ws.projectId);
+          // Keep polling agents.list for bot-home workspaces so live task titles still flow.
+          if (wsId && workspaceIds.length < MAX_AGENT_WORKSPACES) workspaceIds.push(wsId);
+          if ((projId && botHomeProjectIds.has(projId)) || isBotHomeEntry(ws, configuredBotNames)) {
+            if (wsId) botHomeWorkspaceIds.add(wsId);
+            if (projId) botHomeProjectIds.add(projId);
+            continue;
+          }
           const wsProjectName = sanitizeProjectName(ws.project);
           const wsName = sanitizeProjectName(ws.name);
-          if (wsId && workspaceIds.length < MAX_AGENT_WORKSPACES) workspaceIds.push(wsId);
           if (wsId && projId) wsToProjId.set(wsId, projId);
           const resolvedName =
             (projId && Object.prototype.hasOwnProperty.call(projectNamesById, projId)
@@ -940,8 +1110,25 @@ async function refreshHostMetadata(orca: Host, force = false): Promise<boolean> 
     }
   }
 
-  crossMapProfileProjectNames('orchestration', 'worktreeProjectMap', projectNamesById, projectNamesByWorkspaceId);
-  crossMapProfileProjectNames('session_domain', 'workspaceProjectMap', projectNamesById, projectNamesByWorkspaceId);
+  crossMapProfileProjectNames(
+    'orchestration',
+    'worktreeProjectMap',
+    projectNamesById,
+    projectNamesByWorkspaceId,
+    botHomeProjectIds,
+    botHomeWorkspaceIds,
+  );
+  crossMapProfileProjectNames(
+    'session_domain',
+    'workspaceProjectMap',
+    projectNamesById,
+    projectNamesByWorkspaceId,
+    botHomeProjectIds,
+    botHomeWorkspaceIds,
+  );
+
+  for (const pid of botHomeProjectIds) delete projectNamesById[pid];
+  for (const wid of botHomeWorkspaceIds) delete projectNamesByWorkspaceId[wid];
 
   if (hasAgentsList) {
     if (stopping) return false;
@@ -980,6 +1167,12 @@ async function refreshHostMetadata(orca: Host, force = false): Promise<boolean> 
   }
   if (Object.keys(liveTaskTitlesByTerminalId).length > 0) {
     nextMeta.liveTaskTitlesByTerminalId = liveTaskTitlesByTerminalId;
+  }
+  if (botHomeProjectIds.size > 0) {
+    nextMeta.ignoredProjectIds = [...botHomeProjectIds].sort();
+  }
+  if (botHomeWorkspaceIds.size > 0) {
+    nextMeta.ignoredWorkspaceIds = [...botHomeWorkspaceIds].sort();
   }
   const nextSig = hostMetadataSignature(nextMeta);
   const changed = nextSig !== lastHostMetadataSig;

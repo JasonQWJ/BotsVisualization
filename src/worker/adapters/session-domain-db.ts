@@ -328,6 +328,23 @@ export async function scanSessionDomainOrcaV1(
         )
       : null;
 
+    const botHomeSessionIds = new Set<string>();
+    if (
+      requestedTables.includes('journal_chat_state') &&
+      hasColumns(schema.tables, 'agent_session_records', ['session_id', 'record_json'])
+    ) {
+      const recRows = db
+        .prepare('SELECT "session_id", "record_json" FROM "agent_session_records"')
+        .all() as { session_id: unknown; record_json: unknown }[];
+      for (const r of recRows) {
+        if (typeof r.record_json !== 'string') continue;
+        const projected = projectAllowlistedSessionRecord(r.record_json);
+        if (projected && projected.launchDirInBotsDir) {
+          botHomeSessionIds.add(projected.sessionId);
+        }
+      }
+    }
+
     const at = new Date().toISOString();
     const prev: SessionDomainMultiCursor = isSdomCursor(cursor)
       ? cursor
@@ -585,6 +602,10 @@ export async function scanSessionDomainOrcaV1(
               ? row.last_sequence
               : null;
           const ws = mapWorkspaceProject(row.workspace_id, profile.workspaceProjectMap);
+          const isBotHomeFolder =
+            typeof row.workspace_id === 'string' &&
+            row.workspace_id.startsWith('folder:') &&
+            botHomeSessionIds.has(sessionId);
           let rawLifecycle: string | null = null;
           let mappedState: 'working' | 'done' | 'failed' | 'idle' | null = null;
           if (latestLifecycleStmt) {
@@ -606,7 +627,7 @@ export async function scanSessionDomainOrcaV1(
             observed_at: at,
             entity_json: {
               session_id: sessionId,
-              ...(ws.projectId ? { project_id: ws.projectId } : {}),
+              ...(ws.projectId && !isBotHomeFolder ? { project_id: ws.projectId } : {}),
             },
             payload_redacted: {
               table: 'journal_chat_state',
@@ -614,6 +635,7 @@ export async function scanSessionDomainOrcaV1(
               ...(rawLifecycle ? { lifecycle_state: rawLifecycle } : {}),
               ...(mappedState ? { state: mappedState } : {}),
               ...(ws.safeWorkspaceId ? { workspace_id: ws.safeWorkspaceId } : {}),
+              ...(isBotHomeFolder ? { workspace_kind: 'bot_home' } : {}),
             },
             evidence_type: 'observed_snapshot',
             confidence: 'exact',

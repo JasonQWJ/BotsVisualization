@@ -218,6 +218,7 @@ export function classifyEvent(
   const payload = event.payload_redacted ?? {};
   const status = typeof payload.status === 'string' ? payload.status : null;
   const toStatus = typeof payload.to_status === 'string' ? payload.to_status : null;
+  const itemStatus = typeof payload.item_status === 'string' ? payload.item_status : null;
   const state = typeof payload.state === 'string' ? payload.state : null;
   const table = typeof payload.table === 'string' ? payload.table : null;
   const msgType = typeof payload.msg_type === 'string' ? payload.msg_type : null;
@@ -240,7 +241,9 @@ export function classifyEvent(
 
   if (
     (event.source === 'orca_host' && state === 'waiting') ||
-    (table === 'decision_gates' && state !== 'done')
+    (table === 'decision_gates' && state !== 'done') ||
+    (event.source === 'bot_items' &&
+      (status === 'waiting' || toStatus === 'waiting' || itemStatus === 'waiting'))
   ) {
     return { event_kind: 'decision', event_label: '等待外部条件' };
   }
@@ -350,6 +353,7 @@ export function buildEventSummary(
   const fromStatusLabel = readStatusLabel(payload.from_status);
   const toStatusLabel = readStatusLabel(payload.to_status);
   const statusLabel = readStatusLabel(payload.status);
+  const itemStatusLabel = readStatusLabel(payload.item_status);
   const stateLabel = readStatusLabel(payload.state);
   const tableKey = typeof payload.table === 'string' ? payload.table : null;
   const tableLabel = tableKey ? (TABLE_LABELS[tableKey] ?? null) : null;
@@ -371,6 +375,8 @@ export function buildEventSummary(
       parts.push(`单据状态：${toStatusLabel}`);
     } else if (statusLabel) {
       parts.push(`单据状态：${statusLabel}`);
+    } else if (itemStatusLabel) {
+      parts.push(`单据状态：${itemStatusLabel}`);
     }
     if (waitingAskCount !== null && waitingAskCount > 0) {
       parts.push(`等待项 ${Math.floor(waitingAskCount)}`);
