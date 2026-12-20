@@ -18,6 +18,12 @@ import {
   type OrchestrationProfile,
 } from './adapters/orchestration-db';
 import {
+  ORCA_BOT_ITEMS_TABLES,
+  scanBotItems,
+  type BotItemsMultiCursor,
+  type OrcaBotItemsProfile,
+} from './adapters/bot-items-db';
+import {
   ORCA_SESSION_DOMAIN_TABLES,
   scanSessionDomain,
   type AnySessionProfile,
@@ -38,10 +44,12 @@ import {
 } from './adapters/host-events';
 import { profileSignature, safeIdentifier, type Cursor } from './adapters/paged-sqlite';
 import { RecoveryGate } from './adapters/recovery-gate';
-import { project } from './domain/projection';
+import { project, type ProjectionMetadata } from './domain/projection';
+import { sanitizeDisplayText, sanitizeProjectName } from './domain/display';
 import { toStrictJsonValue } from './domain/json-value';
 import { linkTupleKey } from './domain/links';
 
+export type HostMetadataSnapshot = ProjectionMetadata;
 export { toStrictJsonValue };
 import {
   SEATS,
@@ -74,21 +82,25 @@ interface Host {
 }
 
 type AgySourceName = `agy-${SeatId}`;
-type SourceName = 'orchestration' | 'session_domain' | AgySourceName;
+type SourceName = 'orchestration' | 'bot_items' | 'session_domain' | AgySourceName;
 
 const AGY_SOURCES: readonly AgySourceName[] = SEATS.map(seat => `agy-${seat}` as AgySourceName);
-const ALL_SOURCES: readonly SourceName[] = ['orchestration', 'session_domain', ...AGY_SOURCES];
+const ALL_SOURCES: readonly SourceName[] = ['orchestration', 'bot_items', 'session_domain', ...AGY_SOURCES];
 const SAFE_TEXT_RE = /^[\w.:-]{1,160}$/;
 const CONTROL_CHAR = /[\u0000-\u001F\u007F]/;
 const MAX_PROFILE_BYTES = 16384;
 const MAX_MAP_ENTRIES = 128;
 const BASELINE_INTERVAL_MS = 5 * 60 * 1000;
+const HOST_METADATA_REFRESH_MS = 15_000;
+const MAX_AGENT_WORKSPACES = 16;
+const USAGE_LOOKBACK_MS = 48 * 3600 * 1000;
 const SNAPSHOT_PAGE_MARGIN_BYTES = 32 * 1024;
 const MIN_EVENTS_BUDGET_BYTES = 128 * 1024;
 const MAX_UNLINKED_BUDGET_BYTES = 16 * 1024;
 const IDENTITY_DENY_RE = /(?:account|keychain|credential|oauth|auth)/i;
 const SEAT_SET = new Set<string>(SEATS);
 const ORCH_TABLE_SET = new Set<string>(ORCA_ORCHESTRATION_TABLES);
+const BOT_ITEMS_TABLE_SET = new Set<string>(ORCA_BOT_ITEMS_TABLES);
 const SDOM_TABLE_SET = new Set<string>(ORCA_SESSION_DOMAIN_TABLES);
 
 let store: EventStore | null = null;
@@ -97,6 +109,9 @@ let stopping = false;
 let lastHeartbeat = 0;
 let lastBaselineAt = 0;
 let lastBaselineSeq = -1;
+let lastHostMetadataAt = 0;
+let hostMetadataCache: HostMetadataSnapshot = {};
+let workspaceToProjectIdCache = new Map<string, string>();
 let version = 0;
 let activity: Activity = 'unknown';
 
@@ -632,6 +647,7 @@ export function buildSnapshot(
   snapshotVersion: number,
   at: string,
   input?: SnapshotRequest,
+  options?: { metadata?: HostMetadataSnapshot; timezone?: string },
 ): Snapshot {
   const rawProjectId = input?.project_id;
   let projectFilter: string | null = null;
@@ -644,6 +660,16 @@ export function buildSnapshot(
     input?.cursor !== undefined || input?.after_seq !== undefined || input?.limit !== undefined;
   const links = eventStore?.links() ?? [];
   const openGaps = eventStore?.openGaps() ?? [];
+  const atMs = Date.parse(at);
+  const usageEvents =
+    eventStore && Number.isFinite(atMs)
+      ? eventStore.usageEventsSince(new Date(atMs - USAGE_LOOKBACK_MS).toISOString(), at)
+      : undefined;
+  const projectOptions = {
+    metadata: options?.metadata,
+    usageEvents,
+    timezone: options?.timezone,
+  };
 
   if (eventStore && usesPagination) {
     const page = eventStore.readPage({
@@ -657,7 +683,14 @@ export function buildSnapshot(
     const scopedLinks = projectFilter
       ? scopeLinksForProject(links, page.events, projectFilter)
       : links;
-    const projected = project(page.events, scopedLinks, sources, at, snapshotVersion);
+    const projected = project(
+      page.events,
+      scopedLinks,
+      sources,
+      at,
+      snapshotVersion,
+      projectOptions,
+    );
     const fallbackSeq = page.nextCursor ? null : (input?.after_seq ?? null);
     return fitSnapshotEvents(
       projected,
@@ -677,7 +710,7 @@ export function buildSnapshot(
   const scopedLinks = projectFilter
     ? scopeLinksForProject(links, events, projectFilter)
     : links;
-  const projected = project(events, scopedLinks, sources, at, snapshotVersion);
+  const projected = project(events, scopedLinks, sources, at, snapshotVersion, projectOptions);
   const bounds = eventStore?.seqBounds() ?? { minSeq: null, maxSeq: null, prunedThroughSeq: 0 };
   const truncatedByRecentCap =
     rawEvents.length === 1500 &&
@@ -698,7 +731,9 @@ export function buildSnapshot(
 }
 
 function snapshot(input?: SnapshotRequest) {
-  return buildSnapshot(store, [...health.values()], version, now(), input);
+  return buildSnapshot(store, [...health.values()], version, now(), input, {
+    metadata: hostMetadataCache,
+  });
 }
 
 export function saveCompactBaseline(
@@ -714,7 +749,14 @@ export function saveCompactBaseline(
   const rawEvents = eventStore.recent(1500);
   const links = eventStore.links();
   const openGaps = eventStore.openGaps();
-  const projected = project(rawEvents, links, sources, at, snapshotVersion);
+  const atMs = Date.parse(at);
+  const usageEvents = Number.isFinite(atMs)
+    ? eventStore.usageEventsSince(new Date(atMs - USAGE_LOOKBACK_MS).toISOString(), at)
+    : undefined;
+  const projected = project(rawEvents, links, sources, at, snapshotVersion, {
+    metadata: hostMetadataCache,
+    usageEvents,
+  });
   const compact = {
     version: projected.version,
     generated_at: projected.generated_at,
@@ -760,9 +802,160 @@ function saveHeartbeat(force = false) {
   if (result.mode !== 'paused') lastHeartbeat = Date.now();
 }
 
+function clearHostMetadataCache() {
+  lastHostMetadataAt = 0;
+  hostMetadataCache = {};
+  workspaceToProjectIdCache = new Map<string, string>();
+}
+
+function recordAgentsIntoMap(
+  raw: unknown,
+  liveTaskTitlesBySessionId: Record<string, string>,
+  liveTaskTitlesByTerminalId: Record<string, string>,
+): void {
+  if (!isPlainObject(raw) || !Array.isArray(raw.agents)) return;
+  for (const agent of raw.agents) {
+    if (!isPlainObject(agent)) continue;
+    const taskObj = isPlainObject(agent.task) ? agent.task : null;
+    const liveTitle =
+      sanitizeDisplayText(taskObj?.title) ?? sanitizeDisplayText(agent.title);
+    if (!liveTitle) continue;
+    const sessionId = safeText(agent.sessionId);
+    const terminalId = safeText(agent.terminalId);
+    if (sessionId) liveTaskTitlesBySessionId[sessionId] = liveTitle;
+    if (terminalId) liveTaskTitlesByTerminalId[terminalId] = liveTitle;
+  }
+}
+
+function crossMapProfileProjectNames(
+  source: 'orchestration' | 'session_domain',
+  mapKey: 'worktreeProjectMap' | 'workspaceProjectMap',
+  projectNamesById: Record<string, string>,
+  projectNamesByWorkspaceId: Record<string, string>,
+): void {
+  try {
+    const cfg = readConfig(source);
+    const rawMap = cfg?.[mapKey];
+    if (!isPlainObject(rawMap)) return;
+    for (const [wsOrWorktreeId, logicalProjectId] of Object.entries(rawMap)) {
+      if (typeof logicalProjectId !== 'string' || !SAFE_TEXT_RE.test(logicalProjectId)) continue;
+      if (Object.prototype.hasOwnProperty.call(projectNamesById, logicalProjectId)) continue;
+      const candidate =
+        projectNamesByWorkspaceId[wsOrWorktreeId] ??
+        (wsOrWorktreeId.includes('::')
+          ? projectNamesByWorkspaceId[wsOrWorktreeId.slice(0, wsOrWorktreeId.indexOf('::'))]
+          : undefined);
+      if (candidate) projectNamesById[logicalProjectId] = candidate;
+    }
+  } catch {
+    // Missing or invalid profile config never blocks host metadata refresh.
+  }
+}
+
+async function refreshHostMetadata(orca: Host, force = false): Promise<void> {
+  const ts = Date.now();
+  if (!force && lastHostMetadataAt > 0 && ts - lastHostMetadataAt < HOST_METADATA_REFRESH_MS) {
+    return;
+  }
+  const hasProjectList = orca.host.has('project.list');
+  const hasWorkspaceList = orca.host.has('workspace.list');
+  const hasAgentsList = orca.host.has('agents.list');
+  if (!hasProjectList && !hasWorkspaceList && !hasAgentsList) {
+    lastHostMetadataAt = ts;
+    return;
+  }
+  lastHostMetadataAt = ts;
+
+  const projectNamesById: Record<string, string> = {};
+  const projectNamesByWorkspaceId: Record<string, string> = {};
+  const liveTaskTitlesBySessionId: Record<string, string> = {};
+  const liveTaskTitlesByTerminalId: Record<string, string> = {};
+  const wsToProjId = new Map<string, string>();
+  const workspaceIds: string[] = [];
+
+  if (hasProjectList) {
+    try {
+      const raw = await orca.host.call('project.list', toStrictJsonValue({}));
+      if (isPlainObject(raw) && Array.isArray(raw.projects)) {
+        for (const proj of raw.projects) {
+          if (!isPlainObject(proj)) continue;
+          const id = safeText(proj.id);
+          const name = sanitizeProjectName(proj.name);
+          if (id && name) projectNamesById[id] = name;
+        }
+      }
+    } catch {}
+  }
+
+  if (hasWorkspaceList) {
+    try {
+      const raw = await orca.host.call('workspace.list', toStrictJsonValue({ includeStatus: false }));
+      if (isPlainObject(raw) && Array.isArray(raw.workspaces)) {
+        for (const ws of raw.workspaces) {
+          if (!isPlainObject(ws)) continue;
+          const wsId = safeText(ws.id);
+          const projId = safeText(ws.projectId);
+          const wsProjectName = sanitizeProjectName(ws.project);
+          const wsName = sanitizeProjectName(ws.name);
+          if (wsId && workspaceIds.length < MAX_AGENT_WORKSPACES) workspaceIds.push(wsId);
+          if (wsId && projId) wsToProjId.set(wsId, projId);
+          const resolvedName =
+            (projId && Object.prototype.hasOwnProperty.call(projectNamesById, projId)
+              ? projectNamesById[projId]
+              : null) ??
+            wsProjectName ??
+            wsName;
+          if (wsId && resolvedName) projectNamesByWorkspaceId[wsId] = resolvedName;
+          if (projId && resolvedName && !Object.prototype.hasOwnProperty.call(projectNamesById, projId)) {
+            projectNamesById[projId] = resolvedName;
+          }
+        }
+      }
+    } catch {}
+  }
+
+  crossMapProfileProjectNames('orchestration', 'worktreeProjectMap', projectNamesById, projectNamesByWorkspaceId);
+  crossMapProfileProjectNames('session_domain', 'workspaceProjectMap', projectNamesById, projectNamesByWorkspaceId);
+
+  if (hasAgentsList) {
+    try {
+      const raw = await orca.host.call('agents.list', toStrictJsonValue({}));
+      recordAgentsIntoMap(raw, liveTaskTitlesBySessionId, liveTaskTitlesByTerminalId);
+    } catch {}
+
+    const supportsWorkspaceAgents =
+      orca.api.major > 1 || (orca.api.major === 1 && orca.api.minor >= 10);
+    if (supportsWorkspaceAgents && workspaceIds.length > 0) {
+      for (const wsId of workspaceIds) {
+        try {
+          const raw = await orca.host.call('agents.list', toStrictJsonValue({ workspaceId: wsId }));
+          recordAgentsIntoMap(raw, liveTaskTitlesBySessionId, liveTaskTitlesByTerminalId);
+        } catch {}
+      }
+    }
+  }
+
+  const nextMeta: HostMetadataSnapshot = {};
+  if (Object.keys(projectNamesById).length > 0) nextMeta.projectNamesById = projectNamesById;
+  if (Object.keys(projectNamesByWorkspaceId).length > 0) {
+    nextMeta.projectNamesByWorkspaceId = projectNamesByWorkspaceId;
+  }
+  if (Object.keys(liveTaskTitlesBySessionId).length > 0) {
+    nextMeta.liveTaskTitlesBySessionId = liveTaskTitlesBySessionId;
+  }
+  if (Object.keys(liveTaskTitlesByTerminalId).length > 0) {
+    nextMeta.liveTaskTitlesByTerminalId = liveTaskTitlesByTerminalId;
+  }
+  hostMetadataCache = nextMeta;
+  workspaceToProjectIdCache = wsToProjId;
+}
+
 function recordHostEvent(orca: Host, p: Record<string, unknown>) {
   if (!store) return;
-  const result = recordHostStatusEvent(store, hostActivity, health, p, { observedAt: now() });
+  const result = recordHostStatusEvent(store, hostActivity, health, p, {
+    observedAt: now(),
+    workspaceProjectMap: workspaceToProjectIdCache,
+  });
   activity = result.activity;
   if (result.inserted) publish(orca);
 }
@@ -839,7 +1032,7 @@ function readConfig(name: SourceName): Record<string, unknown> | null {
     }
   }
   if (value.mode !== undefined) {
-    if (name === 'orchestration' || name === 'session_domain') {
+    if (name === 'orchestration' || name === 'bot_items' || name === 'session_domain') {
       if (value.mode !== 'orca_v1') throw new Error('映射模式无效');
     } else if (value.mode !== 'protobuf_v1') {
       throw new Error('映射模式无效');
@@ -847,6 +1040,7 @@ function readConfig(name: SourceName): Record<string, unknown> | null {
   }
   if (value.tables !== undefined) {
     if (name === 'orchestration') validateTablesList(value.tables, ORCH_TABLE_SET);
+    else if (name === 'bot_items') validateTablesList(value.tables, BOT_ITEMS_TABLE_SET);
     else if (name === 'session_domain') validateTablesList(value.tables, SDOM_TABLE_SET);
     else throw new Error('映射表配置无效');
   }
@@ -855,6 +1049,7 @@ function readConfig(name: SourceName): Record<string, unknown> | null {
   if (value.corroboratedSessionSeats !== undefined) validateSeatMap(value.corroboratedSessionSeats);
   if (value.worktreeProjectMap !== undefined) validateProjectMap(value.worktreeProjectMap);
   if (value.workspaceProjectMap !== undefined) validateProjectMap(value.workspaceProjectMap);
+  if (value.dispatchProjectMap !== undefined) validateProjectMap(value.dispatchProjectMap);
   if (value.file !== undefined && !isValidConfigPath(value.file)) {
     throw new Error('映射路径无效');
   }
@@ -933,6 +1128,9 @@ async function scanOne(
   if (name === 'orchestration') {
     file = typeof cfg.file === 'string' ? cfg.file : join(orcaRoot, 'orchestration.db');
     roots = [orcaRoot];
+  } else if (name === 'bot_items') {
+    file = typeof cfg.file === 'string' ? cfg.file : join(orcaRoot, 'bot-items.sqlite');
+    roots = [orcaRoot];
   } else if (name === 'session_domain') {
     file = typeof cfg.file === 'string' ? cfg.file : join(orcaRoot, 'agent-session-domain.db');
     roots = await resolveSessionDomainRoots(orcaRoot, policy);
@@ -993,6 +1191,7 @@ async function scanOne(
     ? ((old.cursor_json.cursor as unknown as
         | Cursor
         | MultiTableCursor
+        | BotItemsMultiCursor
         | SessionDomainMultiCursor
         | AgyDirCursor
         | null) ?? null)
@@ -1006,6 +1205,14 @@ async function scanOne(
           roots,
           cfg as unknown as OrchestrationProfile,
           cursor as Cursor | MultiTableCursor | null,
+        );
+      }
+      if (name === 'bot_items') {
+        return scanBotItems(
+          file,
+          roots,
+          cfg as unknown as OrcaBotItemsProfile,
+          cursor as Cursor | BotItemsMultiCursor | null,
         );
       }
       if (name === 'session_domain') {
@@ -1104,6 +1311,9 @@ async function tick(orca: Host) {
 
   try {
     saveHeartbeat();
+    try {
+      await refreshHostMetadata(orca);
+    } catch {}
     if (m !== 'pause') {
       let policy: AgyRootsPolicy | null = null;
       let policyError = false;
@@ -1146,7 +1356,7 @@ async function tick(orca: Host) {
       }
 
       for (const name of ALL_SOURCES) {
-        if (policyError && name !== 'orchestration') {
+        if (policyError && name !== 'orchestration' && name !== 'bot_items') {
           scheduler.failure(name);
           health.set(name, {
             id: name,
@@ -1215,6 +1425,7 @@ export function createEventPaginationService(): EventPaginationService {
 export default async function activate(orca: Host) {
   stopping = false;
   hostActivity.clear();
+  clearHostMetadataCache();
   activity = 'unknown';
   store = new EventStore(join(privateDir, 'events.db'));
   const latest = store.latestBaseline();
@@ -1279,6 +1490,7 @@ export default async function activate(orca: Host) {
 
 export async function deactivate() {
   stopping = true;
+  clearHostMetadataCache();
   if (timer) clearTimeout(timer);
   if (store) {
     try {

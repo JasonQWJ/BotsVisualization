@@ -10,6 +10,7 @@ import {
   type LinkRow,
 } from '../../protocol';
 import { bindingsForEvents, deduplicateLinks } from '../domain/links';
+import { applyEventDisplayFields } from '../domain/display';
 import { redact } from '../security/allowlist-and-redact';
 import {
   DEFAULT_PAGE_LIMIT,
@@ -87,7 +88,8 @@ CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT,event_id
 CREATE TABLE IF NOT EXISTS links_or_bindings(link_id TEXT PRIMARY KEY,from_type TEXT NOT NULL,from_id TEXT NOT NULL,to_type TEXT NOT NULL,to_id TEXT NOT NULL,relation TEXT NOT NULL,evidence_ref TEXT,confidence TEXT NOT NULL,valid_from TEXT NOT NULL,valid_to TEXT);
 CREATE TABLE IF NOT EXISTS checkpoints_and_gaps(source_instance TEXT PRIMARY KEY,generation INTEGER NOT NULL,cursor_json TEXT NOT NULL,last_state_hash TEXT,last_success_at TEXT,last_error_code TEXT,open_gap_since TEXT,gap_reason TEXT);
 CREATE TABLE IF NOT EXISTS baselines(baseline_id TEXT PRIMARY KEY,as_of_seq INTEGER NOT NULL,generated_at TEXT NOT NULL,state_hash TEXT NOT NULL,byte_length INTEGER NOT NULL,snapshot_json TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS idx_baselines_seq ON baselines(as_of_seq DESC);`);
+CREATE INDEX IF NOT EXISTS idx_baselines_seq ON baselines(as_of_seq DESC);
+CREATE INDEX IF NOT EXISTS idx_events_type_source_time ON events(type, source_time);`);
   }
   private parseJsonRecord<T extends object>(raw: unknown): T {
     try {
@@ -115,7 +117,7 @@ CREATE INDEX IF NOT EXISTS idx_baselines_seq ON baselines(as_of_seq DESC);`);
       source_version: typeof r.source_version === 'string' ? r.source_version : null,
     };
     if (Number.isSafeInteger(seqNum)) out.seq = seqNum;
-    return out;
+    return applyEventDisplayFields(out);
   }
   private parseCheckpointRow(r: Record<string, unknown>): CheckpointRow {
     const gen = Number(r.generation);
@@ -562,5 +564,16 @@ ON CONFLICT(link_id) DO UPDATE SET
   checkpoints():CheckpointRow[] { const rows=this.db.prepare('SELECT * FROM checkpoints_and_gaps').all() as Record<string,unknown>[];return rows.map(r=>this.parseCheckpointRow(r)); }
   checkpoint(source:string):CheckpointRow|null {const r=this.db.prepare('SELECT * FROM checkpoints_and_gaps WHERE source_instance=?').get(source) as Record<string,unknown>|undefined;return r?this.parseCheckpointRow(r):null;}
   recent(limit=100):EventRow[] {const rows=this.db.prepare('SELECT * FROM events ORDER BY seq DESC LIMIT ?').all(Math.min(20000,Math.max(1,limit))) as Record<string,unknown>[];return rows.reverse().map(r=>this.parseRow(r));}
+  usageEventsSince(sinceIso:string, upToObservedAtIso?:string, limit=5000):EventRow[] {
+    const safeLimit = Math.max(1, Math.min(10000, Math.floor(limit)));
+    const rows = upToObservedAtIso
+      ? (this.db
+          .prepare("SELECT * FROM events WHERE type = 'usage' AND source_time >= ? AND observed_at <= ? ORDER BY seq ASC LIMIT ?")
+          .all(sinceIso, upToObservedAtIso, safeLimit) as Record<string, unknown>[])
+      : (this.db
+          .prepare("SELECT * FROM events WHERE type = 'usage' AND source_time >= ? ORDER BY seq ASC LIMIT ?")
+          .all(sinceIso, safeLimit) as Record<string, unknown>[]);
+    return rows.map(r => this.parseRow(r));
+  }
   close(){this.db.close();}
 }

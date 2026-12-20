@@ -8,6 +8,7 @@ import {
   type LinkRow,
   type SeatId,
 } from '../../protocol';
+import { applyEventDisplayFields, sanitizeDisplayText } from '../domain/display';
 import { openReadOnly, probe } from './schema-probe';
 import { safeIdentifier, withPage, type BaseProfile, type Cursor } from './paged-sqlite';
 
@@ -368,6 +369,10 @@ export async function scanOrchestrationOrcaV1(
     const nextTables: Partial<Record<OrchestrationTableName, Cursor | null>> = { ...prevTables };
 
     // Lightweight allowlisted lookup maps from the same read-only snapshot.
+    const hasTaskTitle = hasColumns(schema.tables, 'tasks', ['task_title']);
+    const hasTaskDisplayName = hasColumns(schema.tables, 'tasks', ['display_name']);
+    const hasMessageSubject = hasColumns(schema.tables, 'messages', ['subject']);
+
     const dispatchProjectMap = new Map<string, string>();
     if (hasColumns(schema.tables, 'worker_dispatches', ['dispatch_id', 'worktree_id'])) {
       const wdRows = db
@@ -380,6 +385,7 @@ export async function scanOrchestrationOrcaV1(
       }
     }
 
+    const dispatchTaskMap = new Map<string, string>();
     const taskProjectMap = new Map<string, string>();
     if (hasColumns(schema.tables, 'dispatch_contexts', ['id', 'task_id'])) {
       const dcRows = db
@@ -389,11 +395,34 @@ export async function scanOrchestrationOrcaV1(
         const dispatchId = safeId(r.id);
         const taskId = safeId(r.task_id);
         if (dispatchId && taskId) {
+          dispatchTaskMap.set(dispatchId, taskId);
           const projectId = dispatchProjectMap.get(dispatchId);
           if (projectId && !taskProjectMap.has(taskId)) {
             taskProjectMap.set(taskId, projectId);
           }
         }
+      }
+    }
+
+    const taskTitleMap = new Map<string, string>();
+    if ((hasTaskTitle || hasTaskDisplayName) && hasColumns(schema.tables, 'tasks', ['id'])) {
+      const taskCols = [
+        '"id"',
+        ...(hasTaskTitle ? ['"task_title"'] : []),
+        ...(hasTaskDisplayName ? ['"display_name"'] : []),
+      ].join(', ');
+      const tRows = db.prepare(`SELECT ${taskCols} FROM "tasks"`).all() as {
+        id: unknown;
+        task_title?: unknown;
+        display_name?: unknown;
+      }[];
+      for (const r of tRows) {
+        const tid = safeId(r.id);
+        if (!tid) continue;
+        const title =
+          (hasTaskTitle ? sanitizeDisplayText(r.task_title) : null) ??
+          (hasTaskDisplayName ? sanitizeDisplayText(r.display_name) : null);
+        if (title) taskTitleMap.set(tid, title);
       }
     }
 
@@ -411,19 +440,57 @@ export async function scanOrchestrationOrcaV1(
       }
     }
 
+    const openBotRequestIds = new Set<string>();
+    if (hasColumns(schema.tables, 'open_bot_requests', ['message_id'])) {
+      const openRows = db
+        .prepare('SELECT "message_id" FROM "open_bot_requests"')
+        .all() as { message_id: unknown }[];
+      for (const r of openRows) {
+        const msgId = safeId(r.message_id);
+        if (msgId) openBotRequestIds.add(msgId);
+      }
+    }
+
+    const botRequestMsgIds = new Set<string>();
+    const includeBotRequests = requestedTables.includes('bot_requests');
+    if (includeBotRequests && hasColumns(schema.tables, 'bot_requests', ['message_id'])) {
+      const brRows = db
+        .prepare('SELECT "message_id" FROM "bot_requests"')
+        .all() as { message_id: unknown }[];
+      for (const r of brRows) {
+        const msgId = safeId(r.message_id);
+        if (msgId) botRequestMsgIds.add(msgId);
+      }
+    }
+
     const msgHandlesMap = new Map<
       string,
-      { fromSession: string | null; toSession: string | null; type: string | null; sequence: number | null }
+      {
+        fromSession: string | null;
+        toSession: string | null;
+        type: string | null;
+        sequence: number | null;
+        subject: string | null;
+      }
     >();
     if (hasColumns(schema.tables, 'messages', ['id', 'from_handle', 'to_handle', 'type', 'sequence'])) {
+      const msgCols = [
+        '"id"',
+        '"from_handle"',
+        '"to_handle"',
+        '"type"',
+        '"sequence"',
+        ...(hasMessageSubject ? ['"subject"'] : []),
+      ].join(', ');
       const mhRows = db
-        .prepare('SELECT "id", "from_handle", "to_handle", "type", "sequence" FROM "messages"')
+        .prepare(`SELECT ${msgCols} FROM "messages"`)
         .all() as {
         id: unknown;
         from_handle: unknown;
         to_handle: unknown;
         type: unknown;
         sequence: unknown;
+        subject?: unknown;
       }[];
       for (const r of mhRows) {
         const msgId = safeId(r.id);
@@ -433,12 +500,14 @@ export async function scanOrchestrationOrcaV1(
           toSession: stripOrcaSessionPrefix(r.to_handle),
           type: safeEnumToken(r.type),
           sequence: typeof r.sequence === 'number' && Number.isSafeInteger(r.sequence) ? r.sequence : null,
+          subject: hasMessageSubject ? sanitizeDisplayText(r.subject, { stripReplyPrefix: true }) : null,
         });
       }
     }
 
     const events: EventRow[] = [];
     const links: LinkRow[] = [];
+    const seenHandoffKeys = new Set<string>();
     let accumulatedBytes = 0;
     let hasMore = false;
 
@@ -465,10 +534,13 @@ export async function scanOrchestrationOrcaV1(
       const tblCursor = prevTables[table] ?? null;
 
       if (table === 'messages') {
+        const messageCols = hasMessageSubject
+          ? [...REQUIRED_COLUMNS.messages, 'subject']
+          : REQUIRED_COLUMNS.messages;
         const { rows, hasMoreInTable } = queryTableRows(
           db,
           table,
-          REQUIRED_COLUMNS.messages,
+          messageCols,
           'sequence',
           'id',
           'integer',
@@ -480,13 +552,23 @@ export async function scanOrchestrationOrcaV1(
         for (const row of rows) {
           const id = String(row.id);
           const seq = Number(row.sequence);
+          const msgType = safeEnumToken(row.type) ?? 'message';
+          // Deduplicate handoff events owned by bot_requests so the same handoff is not emitted twice.
+          if (msgType === 'handoff' && includeBotRequests && botRequestMsgIds.has(id)) {
+            lastAccepted = { revision: seq, id };
+            continue;
+          }
+          const handoffDedupKey = msgType === 'handoff' ? `msg:${id}` : null;
+          if (handoffDedupKey && seenHandoffKeys.has(handoffDedupKey)) {
+            lastAccepted = { revision: seq, id };
+            continue;
+          }
           const key = sha256(JSON.stringify([profile.fingerprint, 'messages', id, seq]));
           const eventId = `orchestration:${key}`;
           const fromSession = stripOrcaSessionPrefix(row.from_handle);
           const toSession = stripOrcaSessionPrefix(row.to_handle);
           const fromDispatch = extractDispatchHandleId(row.from_handle);
           const toDispatch = extractDispatchHandleId(row.to_handle);
-          const msgType = safeEnumToken(row.type) ?? 'message';
           const mappedType =
             msgType === 'handoff'
               ? 'handoff'
@@ -497,6 +579,9 @@ export async function scanOrchestrationOrcaV1(
                   : 'message';
           const dispatchId = toDispatch ?? fromDispatch;
           const projectId = dispatchId ? dispatchProjectMap.get(dispatchId) : undefined;
+          const taskTitle = hasMessageSubject
+            ? sanitizeDisplayText(row.subject, { stripReplyPrefix: true })
+            : null;
           const entities: Entities = {
             ...(toSession ?? fromSession ? { session_id: (toSession ?? fromSession)! } : {}),
             ...(dispatchId ? { dispatch_id: dispatchId } : {}),
@@ -506,6 +591,7 @@ export async function scanOrchestrationOrcaV1(
           const payload: Record<string, JsonValue> = {
             table: 'messages',
             msg_type: msgType,
+            message_id_hash: sha256(id).slice(0, 16),
             sequence: seq,
             read: Boolean(row.read),
             ...(fromSession ? { from_session_id: fromSession } : {}),
@@ -513,6 +599,7 @@ export async function scanOrchestrationOrcaV1(
             ...(fromDispatch ? { from_dispatch_id: fromDispatch } : {}),
             ...(toDispatch ? { to_dispatch_id: toDispatch } : {}),
             ...(replyTo ? { reply_to_hash: sha256(replyTo).slice(0, 16) } : {}),
+            ...(taskTitle ? { task_title: taskTitle } : {}),
             ...(mappedType === 'done' ? { state: 'done' } : {}),
             ...(mappedType === 'failure' ? { state: 'failed' } : {}),
           };
@@ -531,24 +618,28 @@ export async function scanOrchestrationOrcaV1(
               valid_to: null,
             });
           }
-          const event: EventRow = {
-            event_id: eventId,
-            source: 'orchestration',
-            source_instance: 'orchestration',
-            source_key: sha256(id),
-            type: mappedType,
-            source_time: safeIsoTime(row.delivered_at) ?? safeIsoTime(row.created_at),
-            observed_at: at,
-            entity_json: entities,
-            payload_redacted: payload,
-            evidence_type: 'observed_snapshot',
-            confidence: 'exact',
-            source_version: profile.fingerprint,
-          };
+          const event = applyEventDisplayFields(
+            {
+              event_id: eventId,
+              source: 'orchestration',
+              source_instance: 'orchestration',
+              source_key: sha256(id),
+              type: mappedType,
+              source_time: safeIsoTime(row.delivered_at) ?? safeIsoTime(row.created_at),
+              observed_at: at,
+              entity_json: entities,
+              payload_redacted: payload,
+              evidence_type: 'observed_snapshot',
+              confidence: 'exact',
+              source_version: profile.fingerprint,
+            },
+            { taskTitle },
+          );
           if (!tryPush(event, rowLinks)) {
             stoppedEarly = true;
             break;
           }
+          if (handoffDedupKey) seenHandoffKeys.add(handoffDedupKey);
           lastAccepted = { revision: seq, id };
         }
         nextTables.messages = lastAccepted;
@@ -570,6 +661,19 @@ export async function scanOrchestrationOrcaV1(
         for (const row of rows) {
           const messageId = String(row.message_id);
           const createdAt = String(row.created_at);
+          const rootKeyHash =
+            typeof row.root_key === 'string' && row.root_key.length > 0
+              ? sha256(row.root_key).slice(0, 16)
+              : null;
+          const handoffDedupKey = messageId
+            ? `msg:${messageId}`
+            : rootKeyHash
+              ? `rk:${rootKeyHash}`
+              : null;
+          if (handoffDedupKey && seenHandoffKeys.has(handoffDedupKey)) {
+            lastAccepted = { revision: createdAt, id: messageId };
+            continue;
+          }
           const key = sha256(JSON.stringify([profile.fingerprint, 'bot_requests', messageId, createdAt]));
           const eventId = `orchestration:${key}`;
           const fromBotId = safeId(row.from_bot_id);
@@ -581,24 +685,30 @@ export async function scanOrchestrationOrcaV1(
           const fromSession = msgInfo?.fromSession ?? null;
           const toSession = msgInfo?.toSession ?? null;
           const purpose = safeEnumToken(row.purpose) ?? 'handoff';
-          const awaiting = row.awaiting === 1 || row.awaiting === true;
+          const explicitAwaiting = row.awaiting === 1 || row.awaiting === true;
+          const isOpen = openBotRequestIds.has(messageId) || (explicitAwaiting && !outcomeInfo);
           const depth = typeof row.depth === 'number' && Number.isSafeInteger(row.depth) && row.depth >= 0 ? row.depth : null;
-          const rootKeyHash = typeof row.root_key === 'string' && row.root_key.length > 0 ? sha256(row.root_key).slice(0, 16) : null;
+          const taskTitle = msgInfo?.subject ?? null;
 
           const entities: Entities = {
             ...(toBotId ? { bot_id: toBotId } : fromBotId ? { bot_id: fromBotId } : {}),
             ...(toSession ? { session_id: toSession } : fromSession ? { session_id: fromSession } : {}),
             ...(toSeat ? { agy_seat: toSeat } : {}),
           };
-          const derivedState = awaiting
-            ? 'waiting'
-            : outcomeInfo?.outcome === 'answered'
+          const derivedState =
+            outcomeInfo?.outcome === 'answered'
               ? 'done'
-              : null;
+              : outcomeInfo?.outcome === 'unanswered'
+                ? 'idle'
+                : explicitAwaiting && !outcomeInfo
+                  ? 'waiting'
+                  : null;
           const payload: Record<string, JsonValue> = {
             table: 'bot_requests',
             purpose,
-            awaiting,
+            message_id_hash: sha256(messageId).slice(0, 16),
+            awaiting: isOpen,
+            open_request: isOpen,
             ...(depth !== null ? { depth } : {}),
             ...(rootKeyHash ? { root_key_hash: rootKeyHash } : {}),
             ...(fromBotId ? { from_bot_id: fromBotId } : {}),
@@ -607,6 +717,7 @@ export async function scanOrchestrationOrcaV1(
             ...(toSession ? { to_session_id: toSession } : {}),
             ...(outcomeInfo ? { outcome: outcomeInfo.outcome } : {}),
             ...(derivedState ? { state: derivedState } : {}),
+            ...(taskTitle ? { task_title: taskTitle } : {}),
           };
           const rowLinks: LinkRow[] = [];
           if (fromBotId && fromSession) {
@@ -679,24 +790,28 @@ export async function scanOrchestrationOrcaV1(
               valid_to: null,
             });
           }
-          const event: EventRow = {
-            event_id: eventId,
-            source: 'orchestration',
-            source_instance: 'orchestration',
-            source_key: sha256(messageId),
-            type: purpose === 'handoff' ? 'handoff' : 'bot_request',
-            source_time: safeIsoTime(createdAt),
-            observed_at: at,
-            entity_json: entities,
-            payload_redacted: payload,
-            evidence_type: 'observed_snapshot',
-            confidence: 'exact',
-            source_version: profile.fingerprint,
-          };
+          const event = applyEventDisplayFields(
+            {
+              event_id: eventId,
+              source: 'orchestration',
+              source_instance: 'orchestration',
+              source_key: sha256(messageId),
+              type: purpose === 'handoff' ? 'handoff' : 'bot_request',
+              source_time: safeIsoTime(createdAt),
+              observed_at: at,
+              entity_json: entities,
+              payload_redacted: payload,
+              evidence_type: 'observed_snapshot',
+              confidence: 'exact',
+              source_version: profile.fingerprint,
+            },
+            { taskTitle },
+          );
           if (!tryPush(event, rowLinks)) {
             stoppedEarly = true;
             break;
           }
+          if (handoffDedupKey) seenHandoffKeys.add(handoffDedupKey);
           lastAccepted = { revision: createdAt, id: messageId };
         }
         nextTables.bot_requests = lastAccepted;
@@ -721,6 +836,7 @@ export async function scanOrchestrationOrcaV1(
           const key = sha256(JSON.stringify([profile.fingerprint, 'dispatch_contexts', id, createdAt]));
           const eventId = `orchestration:${key}`;
           const taskId = safeId(row.task_id);
+          const taskTitle = taskId ? (taskTitleMap.get(taskId) ?? null) : null;
           const assigneeSession = safeId(row.assignee_orca_session_id);
           const creatorSession = safeId(row.creator_orca_session_id);
           const retryOf = safeId(row.retry_of_dispatch_id);
@@ -747,6 +863,7 @@ export async function scanOrchestrationOrcaV1(
             ...(retryOf ? { retry_of_dispatch_id: retryOf } : {}),
             ...(creatorSession ? { creator_session_id: creatorSession } : {}),
             ...(assigneeSession ? { assignee_session_id: assigneeSession } : {}),
+            ...(taskTitle ? { task_title: taskTitle } : {}),
           };
           const rowLinks: LinkRow[] = [];
           if (creatorSession && assigneeSession && creatorSession !== assigneeSession) {
@@ -763,20 +880,23 @@ export async function scanOrchestrationOrcaV1(
               valid_to: null,
             });
           }
-          const event: EventRow = {
-            event_id: eventId,
-            source: 'orchestration',
-            source_instance: 'orchestration',
-            source_key: sha256(id),
-            type: state === 'failed' ? 'failure' : retryOf ? 'retry' : 'dispatch',
-            source_time: safeIsoTime(row.completed_at) ?? safeIsoTime(row.dispatched_at) ?? safeIsoTime(createdAt),
-            observed_at: at,
-            entity_json: entities,
-            payload_redacted: payload,
-            evidence_type: 'observed_snapshot',
-            confidence: 'exact',
-            source_version: profile.fingerprint,
-          };
+          const event = applyEventDisplayFields(
+            {
+              event_id: eventId,
+              source: 'orchestration',
+              source_instance: 'orchestration',
+              source_key: sha256(id),
+              type: state === 'failed' ? 'failure' : retryOf ? 'retry' : 'dispatch',
+              source_time: safeIsoTime(row.completed_at) ?? safeIsoTime(row.dispatched_at) ?? safeIsoTime(createdAt),
+              observed_at: at,
+              entity_json: entities,
+              payload_redacted: payload,
+              evidence_type: 'observed_snapshot',
+              confidence: 'exact',
+              source_version: profile.fingerprint,
+            },
+            { taskTitle },
+          );
           if (!tryPush(event, rowLinks)) {
             stoppedEarly = true;
             break;
@@ -804,29 +924,36 @@ export async function scanOrchestrationOrcaV1(
           const updatedAt = String(row.updated_at);
           const key = sha256(JSON.stringify([profile.fingerprint, 'worker_dispatches', dispatchId, updatedAt]));
           const projectId = extractSafeWorktreeProjectId(row.worktree_id, profile.worktreeProjectMap);
+          const taskId = dispatchTaskMap.get(dispatchId);
+          const taskTitle = taskId ? (taskTitleMap.get(taskId) ?? null) : null;
           const state = normalizeOrcaState(row.state);
           const stage = safeEnumToken(row.stage);
-          const event: EventRow = {
-            event_id: `orchestration:${key}`,
-            source: 'orchestration',
-            source_instance: 'orchestration',
-            source_key: sha256(dispatchId),
-            type: 'state_observed',
-            source_time: safeIsoTime(updatedAt) ?? safeIsoTime(row.created_at),
-            observed_at: at,
-            entity_json: {
-              dispatch_id: dispatchId,
-              ...(projectId ? { project_id: projectId } : {}),
+          const event = applyEventDisplayFields(
+            {
+              event_id: `orchestration:${key}`,
+              source: 'orchestration',
+              source_instance: 'orchestration',
+              source_key: sha256(dispatchId),
+              type: 'state_observed',
+              source_time: safeIsoTime(updatedAt) ?? safeIsoTime(row.created_at),
+              observed_at: at,
+              entity_json: {
+                dispatch_id: dispatchId,
+                ...(taskId ? { task_id: taskId } : {}),
+                ...(projectId ? { project_id: projectId } : {}),
+              },
+              payload_redacted: {
+                table: 'worker_dispatches',
+                state,
+                ...(stage ? { stage } : {}),
+                ...(taskTitle ? { task_title: taskTitle } : {}),
+              },
+              evidence_type: 'observed_snapshot',
+              confidence: 'exact',
+              source_version: profile.fingerprint,
             },
-            payload_redacted: {
-              table: 'worker_dispatches',
-              state,
-              ...(stage ? { stage } : {}),
-            },
-            evidence_type: 'observed_snapshot',
-            confidence: 'exact',
-            source_version: profile.fingerprint,
-          };
+            { taskTitle },
+          );
           if (!tryPush(event, [])) {
             stoppedEarly = true;
             break;
@@ -854,33 +981,40 @@ export async function scanOrchestrationOrcaV1(
           const changedAt = Number(row.changed_at);
           const key = sha256(JSON.stringify([profile.fingerprint, 'worker_dock_facts', dispatchId, changedAt]));
           const projectId = dispatchProjectMap.get(dispatchId);
+          const taskId = dispatchTaskMap.get(dispatchId);
+          const taskTitle = taskId ? (taskTitleMap.get(taskId) ?? null) : null;
           const state = normalizeOrcaState(row.state);
           const model = safeModel(row.model);
           const sourceSession = safeId(row.source);
           const reportId = safeId(row.report_id);
-          const event: EventRow = {
-            event_id: `orchestration:${key}`,
-            source: 'orchestration',
-            source_instance: 'orchestration',
-            source_key: sha256(dispatchId),
-            type: 'state_observed',
-            source_time: safeIsoTime(changedAt),
-            observed_at: at,
-            entity_json: {
-              dispatch_id: dispatchId,
-              ...(projectId ? { project_id: projectId } : {}),
+          const event = applyEventDisplayFields(
+            {
+              event_id: `orchestration:${key}`,
+              source: 'orchestration',
+              source_instance: 'orchestration',
+              source_key: sha256(dispatchId),
+              type: 'state_observed',
+              source_time: safeIsoTime(changedAt),
+              observed_at: at,
+              entity_json: {
+                dispatch_id: dispatchId,
+                ...(taskId ? { task_id: taskId } : {}),
+                ...(projectId ? { project_id: projectId } : {}),
+              },
+              payload_redacted: {
+                table: 'worker_dock_facts',
+                state,
+                ...(model ? { model } : {}),
+                ...(sourceSession ? { source_session_id: sourceSession } : {}),
+                ...(reportId ? { report_id_hash: sha256(reportId).slice(0, 16) } : {}),
+                ...(taskTitle ? { task_title: taskTitle } : {}),
+              },
+              evidence_type: 'observed_snapshot',
+              confidence: 'exact',
+              source_version: profile.fingerprint,
             },
-            payload_redacted: {
-              table: 'worker_dock_facts',
-              state,
-              ...(model ? { model } : {}),
-              ...(sourceSession ? { source_session_id: sourceSession } : {}),
-              ...(reportId ? { report_id_hash: sha256(reportId).slice(0, 16) } : {}),
-            },
-            evidence_type: 'observed_snapshot',
-            confidence: 'exact',
-            source_version: profile.fingerprint,
-          };
+            { taskTitle },
+          );
           if (!tryPush(event, [])) {
             stoppedEarly = true;
             break;
@@ -891,10 +1025,15 @@ export async function scanOrchestrationOrcaV1(
         if (hasMoreInTable || stoppedEarly) hasMore = true;
         if (stoppedEarly) break;
       } else if (table === 'tasks') {
+        const taskCols = [
+          ...REQUIRED_COLUMNS.tasks,
+          ...(hasTaskTitle ? ['task_title'] : []),
+          ...(hasTaskDisplayName ? ['display_name'] : []),
+        ];
         const { rows, hasMoreInTable } = queryTableRows(
           db,
           table,
-          REQUIRED_COLUMNS.tasks,
+          taskCols,
           'created_at',
           'id',
           'text',
@@ -912,6 +1051,9 @@ export async function scanOrchestrationOrcaV1(
           const state = normalizeOrcaState(row.status);
           const parentId = safeId(row.parent_id);
           const depIds = safeParseDepIds(row.deps);
+          const taskTitle =
+            (hasTaskTitle ? sanitizeDisplayText(row.task_title) : null) ??
+            (hasTaskDisplayName ? sanitizeDisplayText(row.display_name) : null);
           const rowLinks: LinkRow[] = [];
           for (const dep of depIds) {
             if (dep === id) continue;
@@ -942,27 +1084,31 @@ export async function scanOrchestrationOrcaV1(
               valid_to: null,
             });
           }
-          const event: EventRow = {
-            event_id: eventId,
-            source: 'orchestration',
-            source_instance: 'orchestration',
-            source_key: sha256(id),
-            type: 'state_observed',
-            source_time: safeIsoTime(row.completed_at) ?? safeIsoTime(createdAt),
-            observed_at: at,
-            entity_json: {
-              task_id: id,
-              ...(projectId ? { project_id: projectId } : {}),
+          const event = applyEventDisplayFields(
+            {
+              event_id: eventId,
+              source: 'orchestration',
+              source_instance: 'orchestration',
+              source_key: sha256(id),
+              type: 'state_observed',
+              source_time: safeIsoTime(row.completed_at) ?? safeIsoTime(createdAt),
+              observed_at: at,
+              entity_json: {
+                task_id: id,
+                ...(projectId ? { project_id: projectId } : {}),
+              },
+              payload_redacted: {
+                table: 'tasks',
+                state,
+                dep_count: depIds.length,
+                ...(taskTitle ? { task_title: taskTitle } : {}),
+              },
+              evidence_type: 'observed_snapshot',
+              confidence: 'exact',
+              source_version: profile.fingerprint,
             },
-            payload_redacted: {
-              table: 'tasks',
-              state,
-              dep_count: depIds.length,
-            },
-            evidence_type: 'observed_snapshot',
-            confidence: 'exact',
-            source_version: profile.fingerprint,
-          };
+            { taskTitle },
+          );
           if (!tryPush(event, rowLinks)) {
             stoppedEarly = true;
             break;
@@ -1099,7 +1245,7 @@ export async function scanOrchestration(
           });
         }
       }
-      return {
+      return applyEventDisplayFields({
         event_id: `orchestration:${key}`,
         source: 'orchestration',
         source_instance: 'orchestration',
@@ -1112,7 +1258,7 @@ export async function scanOrchestration(
         evidence_type: 'observed_snapshot',
         confidence: 'exact',
         source_version: legacyProfile.fingerprint,
-      } satisfies EventRow;
+      });
     },
   );
   return {

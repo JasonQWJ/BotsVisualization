@@ -1,8 +1,50 @@
-import { SEATS, stale, type Entities, type EventRow, type JsonValue, type LinkRow, type Snapshot, type SeatView, type GraphNode, type GraphEdge, type SourceHealth, type SeatState, type SeatId } from '../../protocol';
+import {
+  SEATS,
+  stale,
+  type Entities,
+  type EventRow,
+  type GraphEdge,
+  type GraphNode,
+  type JsonValue,
+  type LinkRow,
+  type SeatId,
+  type SeatState,
+  type SeatView,
+  type Snapshot,
+  type SourceHealth,
+  type UsageToday,
+} from '../../protocol';
+import {
+  applyEventDisplayFields,
+  finiteFraction,
+  finiteNonNeg,
+  isSafeModelName,
+  medianFinite,
+  normalizeFiniteNumber,
+  resolveEffectiveTimeZone,
+  resolveLocalDateKey,
+  sanitizeDisplayText,
+  sanitizeProjectName,
+} from './display';
 import { createSeatResolver } from './links';
 import { toStrictJsonValue } from './json-value';
+
+export interface ProjectionMetadata {
+  projectNamesById?: Readonly<Record<string, string>>;
+  projectNamesByWorkspaceId?: Readonly<Record<string, string>>;
+  liveTaskTitlesBySessionId?: Readonly<Record<string, string>>;
+  liveTaskTitlesByTerminalId?: Readonly<Record<string, string>>;
+}
+
+export interface ProjectOptions {
+  metadata?: ProjectionMetadata;
+  usageEvents?: readonly EventRow[];
+  timezone?: string;
+}
+
 const roles = ['主秘书', '协调者', 'Worker A', 'Worker B', '只读盲审 QA', '侦察与限额替补'];
 const roleBySeat = new Map<SeatId, string>(SEATS.map((id, i) => [id, roles[i]]));
+
 function status(value: unknown): SeatState {
   if (value === 'waiting' || value === 'waiting_human') return 'waiting_human';
   if (value === 'blocked') return 'blocked';
@@ -11,6 +53,25 @@ function status(value: unknown): SeatState {
   if (value === 'idle') return 'idle';
   return 'unknown';
 }
+
+function recordGet(map: Readonly<Record<string, string>> | undefined, key: unknown): string | null {
+  if (!map || typeof key !== 'string' || key.length === 0) return null;
+  if (!Object.prototype.hasOwnProperty.call(map, key)) return null;
+  const val = map[key];
+  return typeof val === 'string' && val.length > 0 ? val : null;
+}
+
+function setNodeOptionalText(
+  target: GraphNode,
+  projectName: string | null,
+  taskTitle: string | null,
+  summary: string | null,
+): void {
+  if (projectName !== null) target.project_name = projectName;
+  if (taskTitle !== null) target.task_title = taskTitle;
+  if (summary !== null) target.summary = summary;
+}
+
 /** Only exact dependency edges affect layout; cycles are placed in the first column. */
 export function layout(nodes: GraphNode[], edges: GraphEdge[]): GraphNode[] {
   const degree = new Map(nodes.map(n => [n.id, 0]));
@@ -56,9 +117,13 @@ export function layout(nodes: GraphNode[], edges: GraphEdge[]): GraphNode[] {
     if (n.event_id !== undefined) out.event_id = n.event_id;
     if (typeof n.project_id === 'string' && n.project_id.length > 0) out.project_id = n.project_id;
     if (Array.isArray(n.project_ids)) out.project_ids = [...n.project_ids];
+    if (typeof n.project_name === 'string' && n.project_name.length > 0) out.project_name = n.project_name;
+    if (typeof n.task_title === 'string' && n.task_title.length > 0) out.task_title = n.task_title;
+    if (typeof n.summary === 'string' && n.summary.length > 0) out.summary = n.summary;
     return out;
   });
 }
+
 function sanitizePlainRecord<T extends object>(value: unknown): T {
   const clean = toStrictJsonValue(value);
   if (clean !== null && typeof clean === 'object' && !Array.isArray(clean)) {
@@ -66,8 +131,12 @@ function sanitizePlainRecord<T extends object>(value: unknown): T {
   }
   return {} as T;
 }
-function sanitizeEventRow(e: EventRow): EventRow {
-  const out: EventRow = {
+
+function sanitizeEventRow(
+  e: EventRow,
+  overrides?: { projectName?: string | null; taskTitle?: string | null },
+): EventRow {
+  const base: EventRow = {
     event_id: e.event_id,
     source: e.source,
     source_instance: e.source_instance,
@@ -81,9 +150,13 @@ function sanitizeEventRow(e: EventRow): EventRow {
     confidence: e.confidence,
     source_version: typeof e.source_version === 'string' ? e.source_version : null,
   };
-  if (typeof e.seq === 'number' && Number.isFinite(e.seq)) out.seq = e.seq;
-  return out;
+  if (typeof e.seq === 'number' && Number.isFinite(e.seq)) base.seq = e.seq;
+  if (typeof e.task_title === 'string') base.task_title = e.task_title;
+  if (typeof e.summary === 'string') base.summary = e.summary;
+  if (typeof e.project_name === 'string') base.project_name = e.project_name;
+  return applyEventDisplayFields(base, overrides);
 }
+
 function sanitizeLinkRow(l: LinkRow): LinkRow {
   return {
     link_id: l.link_id,
@@ -98,56 +171,405 @@ function sanitizeLinkRow(l: LinkRow): LinkRow {
     valid_to: typeof l.valid_to === 'string' ? l.valid_to : null,
   };
 }
-/** Projection is based on observed_at, not speculative source chronology. */
-export function project(events: EventRow[], links: LinkRow[], sources: SourceHealth[], at: string, version = 0): Snapshot {
-  const filtered = events.filter(e => {
-    if (e.observed_at <= at) return true;
-    if (e.type === 'gap' && typeof e.payload_redacted.from === 'string' && Number.isFinite(Date.parse(e.payload_redacted.from))) {
-      return e.payload_redacted.from <= at;
+
+interface UsageEntry {
+  source: string;
+  sourceTime: string;
+  observedAt: string;
+  seq: number;
+  model: string | null;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cacheReadTokens: number | null;
+  cacheHitRate: number | null;
+  ttftMs: number | null;
+  speedTps: number | null;
+}
+
+function isNewerUsageEntry(candidate: UsageEntry, existing: UsageEntry): boolean {
+  if (candidate.sourceTime !== existing.sourceTime) {
+    return candidate.sourceTime > existing.sourceTime;
+  }
+  if (candidate.observedAt !== existing.observedAt) {
+    return candidate.observedAt > existing.observedAt;
+  }
+  return candidate.seq >= existing.seq;
+}
+
+function computeUsageToday(
+  candidates: readonly EventRow[],
+  seatResolver: ReturnType<typeof createSeatResolver>,
+  at: string,
+  timezone: string,
+): Map<SeatId, UsageToday> {
+  const windowDate = resolveLocalDateKey(at, timezone);
+  const result = new Map<SeatId, UsageToday>();
+  if (!windowDate) return result;
+
+  const seenEventIds = new Set<string>();
+  const bySeatAndKey = new Map<SeatId, Map<string, UsageEntry>>();
+
+  for (const e of candidates) {
+    if (e.type !== 'usage' || e.confidence !== 'exact' || e.observed_at > at) continue;
+    if (seenEventIds.has(e.event_id)) continue;
+    seenEventIds.add(e.event_id);
+
+    const sourceTime = typeof e.source_time === 'string' ? e.source_time : null;
+    if (!sourceTime || resolveLocalDateKey(sourceTime, timezone) !== windowDate) continue;
+
+    const ent = e.entity_json ?? {};
+    const refs: { type: string; id: string }[] = [];
+    if (ent.bot_id) refs.push({ type: 'bot', id: ent.bot_id });
+    if (ent.session_id) refs.push({ type: 'session', id: ent.session_id });
+    if (ent.agy_seat) refs.push({ type: 'seat', id: ent.agy_seat });
+    if (refs.length === 0) continue;
+
+    const resolution = seatResolver.resolve(refs, false);
+    if (!resolution.seat) continue;
+
+    const payload = e.payload_redacted ?? {};
+    const entry: UsageEntry = {
+      source: e.source,
+      sourceTime,
+      observedAt: e.observed_at,
+      seq: typeof e.seq === 'number' && Number.isFinite(e.seq) ? e.seq : 0,
+      model: isSafeModelName(payload.model),
+      inputTokens: finiteNonNeg(payload.input_tokens),
+      outputTokens: finiteNonNeg(payload.output_tokens),
+      cacheReadTokens: finiteNonNeg(payload.cache_read_tokens),
+      cacheHitRate: finiteFraction(payload.cache_hit_rate),
+      ttftMs: finiteNonNeg(payload.ttft_ms),
+      speedTps: finiteNonNeg(payload.speed_tps) ?? finiteNonNeg(payload.tokens_per_sec),
+    };
+
+    let seatMap = bySeatAndKey.get(resolution.seat);
+    if (!seatMap) {
+      seatMap = new Map<string, UsageEntry>();
+      bySeatAndKey.set(resolution.seat, seatMap);
     }
-    return false;
-  }).sort((a, b) => (a.observed_at < b.observed_at ? -1 : a.observed_at > b.observed_at ? 1 : (a.seq ?? 0) - (b.seq ?? 0)));
-  const seats: SeatView[] = SEATS.map((id,i) => ({id,role:roles[i],state:'unknown',needs_you:null,sessions:null,qa_round:null,qa_applicable:id==='qa',usage_tokens:null,quota_fraction:null}));
-  type Aggregate = {sessions:Map<string,SeatState>; needs:Set<string>; states:Map<string,SeatState>; lastAt:string; source:string};
-  const assigned = new Map<string, Aggregate>();
-  const latestUsage = new Map<string,{seat:string;tokens:number}>();
-  const nodes = new Map<string, GraphNode>(), edges: GraphEdge[] = [];
-  const unlinked: {event_id:string;reason:string}[] = [];
+    const existing = seatMap.get(e.source_key);
+    if (!existing || isNewerUsageEntry(entry, existing)) {
+      seatMap.set(e.source_key, entry);
+    }
+  }
+
+  for (const [seatId, seatMap] of bySeatAndKey) {
+    const entries = [...seatMap.values()].sort((a, b) =>
+      a.sourceTime < b.sourceTime
+        ? -1
+        : a.sourceTime > b.sourceTime
+          ? 1
+          : a.observedAt < b.observedAt
+            ? -1
+            : a.observedAt > b.observedAt
+              ? 1
+              : a.seq - b.seq,
+    );
+    if (entries.length === 0) continue;
+
+    let inputSum = 0;
+    let hasInput = false;
+    let outputSum = 0;
+    let hasOutput = false;
+    let cacheReadSum = 0;
+    let hasCacheRead = false;
+    let allTokenRowsFromAgy = true;
+    const hitRates: number[] = [];
+    const ttfts: number[] = [];
+    const speeds: number[] = [];
+    let latestModel: string | null = null;
+
+    for (const entry of entries) {
+      if (entry.model !== null) latestModel = entry.model;
+      if (entry.inputTokens !== null) {
+        inputSum += entry.inputTokens;
+        hasInput = true;
+        if (entry.source !== 'agy') allTokenRowsFromAgy = false;
+      }
+      if (entry.outputTokens !== null) {
+        outputSum += entry.outputTokens;
+        hasOutput = true;
+      }
+      if (entry.cacheReadTokens !== null) {
+        cacheReadSum += entry.cacheReadTokens;
+        hasCacheRead = true;
+        if (entry.source !== 'agy') allTokenRowsFromAgy = false;
+      }
+      if (entry.cacheHitRate !== null) hitRates.push(entry.cacheHitRate);
+      if (entry.ttftMs !== null) ttfts.push(entry.ttftMs);
+      if (entry.speedTps !== null) speeds.push(entry.speedTps);
+    }
+
+    const inputTokens = hasInput ? normalizeFiniteNumber(inputSum) : null;
+    const outputTokens = hasOutput ? normalizeFiniteNumber(outputSum) : null;
+    const cacheReadTokens = hasCacheRead ? normalizeFiniteNumber(cacheReadSum) : null;
+
+    let cacheHitRate: number | null = null;
+    if (
+      allTokenRowsFromAgy &&
+      inputTokens !== null &&
+      cacheReadTokens !== null &&
+      inputTokens + cacheReadTokens > 0
+    ) {
+      cacheHitRate = finiteFraction(cacheReadTokens / (inputTokens + cacheReadTokens));
+    }
+    if (cacheHitRate === null && hitRates.length > 0) {
+      cacheHitRate = finiteFraction(medianFinite(hitRates));
+    }
+
+    const latestEntryModel = entries.at(-1)?.model ?? latestModel;
+
+    result.set(seatId, {
+      window_date: windowDate,
+      timezone,
+      requests: entries.length,
+      model: latestEntryModel,
+      input_tokens: inputTokens,
+      output_tokens: outputTokens,
+      cache_read_tokens: cacheReadTokens,
+      cache_hit_rate: cacheHitRate,
+      ttft_ms: medianFinite(ttfts),
+      speed_tps: medianFinite(speeds),
+      quota_fraction: null,
+    });
+  }
+
+  return result;
+}
+
+/** Projection is based on observed_at, not speculative source chronology. */
+export function project(
+  events: EventRow[],
+  links: LinkRow[],
+  sources: SourceHealth[],
+  at: string,
+  version = 0,
+  options?: ProjectOptions,
+): Snapshot {
+  const metadata = options?.metadata;
+  const timezone = resolveEffectiveTimeZone(options?.timezone);
+
+  const filteredRaw = events
+    .filter(e => {
+      if (e.observed_at <= at) return true;
+      if (
+        e.type === 'gap' &&
+        typeof e.payload_redacted.from === 'string' &&
+        Number.isFinite(Date.parse(e.payload_redacted.from))
+      ) {
+        return e.payload_redacted.from <= at;
+      }
+      return false;
+    })
+    .sort((a, b) =>
+      a.observed_at < b.observed_at ? -1 : a.observed_at > b.observed_at ? 1 : (a.seq ?? 0) - (b.seq ?? 0),
+    );
+
+  // Deduplicate historical orchestration handoffs when both messages & bot_requests exist.
+  const botRequestHandoffKeys = new Set<string>();
+  for (const e of filteredRaw) {
+    if (
+      e.source === 'orchestration' &&
+      e.type === 'handoff' &&
+      e.payload_redacted?.table === 'bot_requests' &&
+      typeof e.source_key === 'string' &&
+      e.source_key.length > 0
+    ) {
+      botRequestHandoffKeys.add(e.source_key);
+    }
+  }
+  const filtered =
+    botRequestHandoffKeys.size === 0
+      ? filteredRaw
+      : filteredRaw.filter(
+          e =>
+            !(
+              e.source === 'orchestration' &&
+              e.type === 'handoff' &&
+              e.payload_redacted?.table === 'messages' &&
+              typeof e.source_key === 'string' &&
+              botRequestHandoffKeys.has(e.source_key)
+            ),
+        );
+
+  // Pre-collect sanitized task/item/dispatch titles so related events inherit human-readable titles.
+  const taskTitlesByTaskId = new Map<string, string>();
+  const taskTitlesByItemId = new Map<string, string>();
+  const taskTitlesByDispatchId = new Map<string, string>();
+  for (const e of filtered) {
+    const ent = e.entity_json ?? {};
+    const payload = e.payload_redacted ?? {};
+    const rawTitle =
+      typeof e.task_title === 'string'
+        ? e.task_title
+        : typeof payload.task_title === 'string'
+          ? payload.task_title
+          : null;
+    const cleanTitle = sanitizeDisplayText(rawTitle, {
+      stripReplyPrefix: e.type === 'handoff' || payload.table === 'messages',
+    });
+    if (!cleanTitle) continue;
+    if (ent.task_id) taskTitlesByTaskId.set(ent.task_id, cleanTitle);
+    if (ent.item_id) taskTitlesByItemId.set(ent.item_id, cleanTitle);
+    if (ent.dispatch_id) taskTitlesByDispatchId.set(ent.dispatch_id, cleanTitle);
+  }
+
+  const lookupProjectName = (
+    event: EventRow,
+    ent: Entities,
+    payload: Record<string, JsonValue>,
+  ): string | null => {
+    const candidates = [
+      typeof event.project_name === 'string' ? event.project_name : null,
+      typeof payload.project_name === 'string' ? payload.project_name : null,
+      recordGet(metadata?.projectNamesById, ent.project_id),
+      recordGet(metadata?.projectNamesByWorkspaceId, payload.workspace_id),
+      recordGet(metadata?.projectNamesByWorkspaceId, payload.workspace_list_id),
+    ];
+    for (const c of candidates) {
+      const clean = sanitizeProjectName(c);
+      if (clean !== null) return clean;
+    }
+    return null;
+  };
+
+  const lookupTaskTitle = (
+    event: EventRow,
+    ent: Entities,
+    payload: Record<string, JsonValue>,
+  ): string | null => {
+    const stripRe = event.type === 'handoff' || payload.table === 'messages';
+    const direct =
+      (typeof event.task_title === 'string'
+        ? sanitizeDisplayText(event.task_title, { stripReplyPrefix: stripRe })
+        : null) ??
+      (typeof payload.task_title === 'string'
+        ? sanitizeDisplayText(payload.task_title, { stripReplyPrefix: stripRe })
+        : null);
+    if (direct !== null) return direct;
+    if (ent.task_id && taskTitlesByTaskId.has(ent.task_id)) {
+      return taskTitlesByTaskId.get(ent.task_id)!;
+    }
+    if (ent.item_id && taskTitlesByItemId.has(ent.item_id)) {
+      return taskTitlesByItemId.get(ent.item_id)!;
+    }
+    if (ent.dispatch_id && taskTitlesByDispatchId.has(ent.dispatch_id)) {
+      return taskTitlesByDispatchId.get(ent.dispatch_id)!;
+    }
+    const liveTitle =
+      sanitizeDisplayText(recordGet(metadata?.liveTaskTitlesBySessionId, ent.session_id)) ??
+      sanitizeDisplayText(recordGet(metadata?.liveTaskTitlesByTerminalId, payload.terminal_id));
+    return liveTitle;
+  };
+
+  const seats: SeatView[] = SEATS.map((id, i) => ({
+    id,
+    role: roles[i],
+    state: 'unknown',
+    needs_you: null,
+    sessions: null,
+    qa_round: null,
+    qa_applicable: id === 'qa',
+    usage_tokens: null,
+    quota_fraction: null,
+  }));
+
+  type Aggregate = {
+    sessions: Map<string, SeatState>;
+    needs: Set<string>;
+    states: Map<string, SeatState>;
+    lastAt: string;
+    source: string;
+    liveTaskTitle: string | null;
+    latestTaskTitle: string | null;
+    latestSummary: string | null;
+    latestProjectName: string | null;
+  };
+
+  const assigned = new Map<SeatId, Aggregate>();
+  const latestUsage = new Map<string, { seat: SeatId; tokens: number }>();
+  const nodes = new Map<string, GraphNode>();
+  const edges: GraphEdge[] = [];
+  const unlinked: { event_id: string; reason: string }[] = [];
   const itemIndex = new Map<string, Set<string>>();
   const seatProjectIds = new Map<SeatId, Set<string>>();
   const seatResolver = createSeatResolver(links, at);
+  const usageTodayBySeat = computeUsageToday(
+    options?.usageEvents ? [...options.usageEvents, ...filtered] : filtered,
+    seatResolver,
+    at,
+    timezone,
+  );
   const atMs = Date.parse(at);
   const sourcesById = new Map(sources.map(s => [s.id, s]));
-  for (const e of filtered) {
+  const projectedEvents: EventRow[] = [];
+
+  for (const rawEvent of filtered) {
+    const rawEnt = rawEvent.entity_json ?? {};
+    const rawPayload = rawEvent.payload_redacted ?? {};
+    const resolvedProjectName = lookupProjectName(rawEvent, rawEnt, rawPayload);
+    const resolvedTaskTitle = lookupTaskTitle(rawEvent, rawEnt, rawPayload);
+    const e = sanitizeEventRow(rawEvent, {
+      projectName: resolvedProjectName,
+      taskTitle: resolvedTaskTitle,
+    });
+    projectedEvents.push(e);
+
     const ent = e.entity_json;
-    const refs: {type:string;id:string}[] = [];
-    if (ent.bot_id) refs.push({type:'bot',id:ent.bot_id});
-    if (ent.session_id) refs.push({type:'session',id:ent.session_id});
-    if (ent.agy_seat) refs.push({type:'seat',id:ent.agy_seat});
-    const resolution = e.confidence === 'exact' ? seatResolver.resolve(refs, false) : {seat:null,confidence:'unknown' as const,reason:'事件并非精确证据',evidence:[]};
-    if (!resolution.seat && e.type !== 'gap') unlinked.push({event_id:e.event_id,reason:resolution.reason});
+    const refs: { type: string; id: string }[] = [];
+    if (ent.bot_id) refs.push({ type: 'bot', id: ent.bot_id });
+    if (ent.session_id) refs.push({ type: 'session', id: ent.session_id });
+    if (ent.agy_seat) refs.push({ type: 'seat', id: ent.agy_seat });
+    const resolution =
+      e.confidence === 'exact'
+        ? seatResolver.resolve(refs, false)
+        : { seat: null, confidence: 'unknown' as const, reason: '事件并非精确证据', evidence: [] };
+    if (!resolution.seat && e.type !== 'gap') unlinked.push({ event_id: e.event_id, reason: resolution.reason });
     if (resolution.seat) {
       let a = assigned.get(resolution.seat);
       if (!a) {
-        a = {sessions:new Map(),needs:new Set(),states:new Map(),lastAt:e.observed_at,source:e.source_instance};
+        a = {
+          sessions: new Map(),
+          needs: new Set(),
+          states: new Map(),
+          lastAt: e.observed_at,
+          source: e.source_instance,
+          liveTaskTitle: null,
+          latestTaskTitle: null,
+          latestSummary: null,
+          latestProjectName: null,
+        };
         assigned.set(resolution.seat, a);
       }
-      const state = status(e.payload_redacted.state), item = ent.item_id ?? ent.session_id ?? e.source_key;
-      if (ent.session_id && (state!=='unknown' || !a.sessions.has(ent.session_id))) a.sessions.set(ent.session_id,state);
-      if (state !== 'unknown') {a.states.set(item,state); a.lastAt=e.observed_at; a.source=e.source_instance;}
+      const state = status(e.payload_redacted.state);
+      const item = ent.item_id ?? ent.session_id ?? e.source_key;
+      if (ent.session_id && (state !== 'unknown' || !a.sessions.has(ent.session_id))) {
+        a.sessions.set(ent.session_id, state);
+      }
+      if (state !== 'unknown') {
+        a.states.set(item, state);
+        a.lastAt = e.observed_at;
+        a.source = e.source_instance;
+      }
       if (e.type === 'needs_you' || state === 'waiting_human') a.needs.add(item);
       else if (state !== 'unknown') a.needs.delete(item);
       if (resolution.seat === 'qa' && e.type === 'qa_reject') {
         const round = e.payload_redacted.round;
-        if (round === 1 || round === 2 || round === '1' || round === '2') seats[4].qa_round = Number(round);
+        if (round === 1 || round === 2 || round === '1' || round === '2') {
+          seats[4].qa_round = Number(round);
+        }
       }
       if (e.type === 'usage') {
-        const n=e.payload_redacted.input_tokens, o=e.payload_redacted.output_tokens;
-        const nVal = typeof n === 'number' && Number.isFinite(n) ? n : null;
-        const oVal = typeof o === 'number' && Number.isFinite(o) ? o : null;
+        const nVal = finiteNonNeg(e.payload_redacted.input_tokens);
+        const oVal = finiteNonNeg(e.payload_redacted.output_tokens);
         if (nVal !== null || oVal !== null) {
           const sum = (nVal ?? 0) + (oVal ?? 0);
-          if (Number.isFinite(sum)) latestUsage.set(`${e.source_instance}:${e.source_key}`,{seat:resolution.seat,tokens:sum});
+          if (Number.isFinite(sum)) {
+            latestUsage.set(`${e.source_instance}:${e.source_key}`, {
+              seat: resolution.seat,
+              tokens: Object.is(sum, -0) ? 0 : sum,
+            });
+          }
         }
       }
       let projSet = seatProjectIds.get(resolution.seat);
@@ -156,63 +578,164 @@ export function project(events: EventRow[], links: LinkRow[], sources: SourceHea
         seatProjectIds.set(resolution.seat, projSet);
       }
       if (ent.project_id) projSet.add(ent.project_id);
-      const id=`seat:${resolution.seat}`;
-      nodes.set(id,{id,label:`${resolution.seat} · ${roleBySeat.get(resolution.seat) ?? ''}`,kind:'seat',seat:resolution.seat,x:0,y:0,event_id:e.event_id,project_ids:[]});
+
+      const sessionLiveTitle =
+        sanitizeDisplayText(recordGet(metadata?.liveTaskTitlesBySessionId, ent.session_id)) ??
+        sanitizeDisplayText(
+          recordGet(metadata?.liveTaskTitlesByTerminalId, e.payload_redacted.terminal_id),
+        );
+      if (sessionLiveTitle !== null) a.liveTaskTitle = sessionLiveTitle;
+      if (typeof e.task_title === 'string' && e.task_title.length > 0) {
+        a.latestTaskTitle = e.task_title;
+      }
+      if (typeof e.summary === 'string' && e.summary.length > 0) {
+        a.latestSummary = e.summary;
+      }
+      if (typeof e.project_name === 'string' && e.project_name.length > 0) {
+        a.latestProjectName = e.project_name;
+      }
+
+      const seatNodeId = `seat:${resolution.seat}`;
+      const seatNode: GraphNode = {
+        id: seatNodeId,
+        label: `${resolution.seat} · ${roleBySeat.get(resolution.seat) ?? ''}`,
+        kind: 'seat',
+        seat: resolution.seat,
+        x: 0,
+        y: 0,
+        event_id: e.event_id,
+        project_ids: [],
+      };
+      setNodeOptionalText(
+        seatNode,
+        a.latestProjectName,
+        a.liveTaskTitle ?? a.latestTaskTitle,
+        a.latestSummary,
+      );
+      nodes.set(seatNodeId, seatNode);
     }
     if (ent.project_id) {
-      const id=`project:${ent.project_id}`;
-      nodes.set(id,{id,label:`项目 ${ent.project_id}`,kind:'project',project_id:ent.project_id,x:0,y:0,event_id:e.event_id});
-    }
-    const item=ent.task_id ?? ent.item_id ?? ent.session_id;
-    if (item) {
-      const type=ent.task_id?'task':ent.item_id?'item':'session';
-      const id=`item:${encodeURIComponent(ent.project_id??'_')}:${type}:${item}`;
-      nodes.set(id,{
+      const id = `project:${ent.project_id}`;
+      const projectNode: GraphNode = {
         id,
-        label:`${ent.task_id?'任务':ent.item_id?'单据':'会话'} ${item}`,
-        kind:type==='session'?'session':'task',
+        label: `项目 ${ent.project_id}`,
+        kind: 'project',
+        project_id: ent.project_id,
+        x: 0,
+        y: 0,
+        event_id: e.event_id,
+      };
+      if (typeof e.project_name === 'string' && e.project_name.length > 0) {
+        projectNode.project_name = e.project_name;
+      }
+      nodes.set(id, projectNode);
+    }
+    const item = ent.task_id ?? ent.item_id ?? ent.session_id;
+    if (item) {
+      const type = ent.task_id ? 'task' : ent.item_id ? 'item' : 'session';
+      const id = `item:${encodeURIComponent(ent.project_id ?? '_')}:${type}:${item}`;
+      const itemNode: GraphNode = {
+        id,
+        label: `${ent.task_id ? '任务' : ent.item_id ? '单据' : '会话'} ${item}`,
+        kind: type === 'session' ? 'session' : 'task',
         ...(typeof ent.project_id === 'string' && ent.project_id.length > 0 ? { project_id: ent.project_id } : {}),
-        x:0,
-        y:0,
-        event_id:e.event_id,
-      });
-      const key=`${type}:${item}`;
-      let choices=itemIndex.get(key);
+        x: 0,
+        y: 0,
+        event_id: e.event_id,
+      };
+      setNodeOptionalText(
+        itemNode,
+        typeof e.project_name === 'string' && e.project_name.length > 0 ? e.project_name : null,
+        typeof e.task_title === 'string' && e.task_title.length > 0 ? e.task_title : null,
+        typeof e.summary === 'string' && e.summary.length > 0 ? e.summary : null,
+      );
+      nodes.set(id, itemNode);
+      const key = `${type}:${item}`;
+      let choices = itemIndex.get(key);
       if (!choices) {
-        choices=new Set<string>();
-        itemIndex.set(key,choices);
+        choices = new Set<string>();
+        itemIndex.set(key, choices);
       }
       choices.add(id);
     }
   }
+
   for (const [seatId, projSet] of seatProjectIds) {
     const node = nodes.get(`seat:${seatId}`);
     if (node) node.project_ids = [...projSet];
   }
+
   for (const seat of seats) {
-    const a=assigned.get(seat.id); if (!a) continue;
-    seat.sessions=[...a.sessions.values()].includes('unknown')?null:[...a.sessions.values()].filter(s=>['working','waiting_human','blocked'].includes(s)).length; seat.needs_you=a.needs.size||a.states.size?a.needs.size:null;
-    const tokens=[...latestUsage.values()].filter(u=>u.seat===seat.id);
-    const totalTokens = tokens.length?tokens.reduce((sum,u)=>sum+u.tokens,0):null;
-    seat.usage_tokens = totalTokens !== null && Number.isFinite(totalTokens) ? totalTokens : null;
-    const states=[...a.states.values()];
-    const health=sourcesById.get(a.source);
-    const error=health && ['incompatible','degraded'].includes(health.state) && (!health.last_success_at || health.last_success_at<=at);
-    const suspected=states.includes('working') && health?.state==='ok' && !stale(health.last_success_at,health.poll_ms,atMs) && atMs-Date.parse(a.lastAt)>300_000;
-    seat.state=a.needs.size?'waiting_human':error?'source_error':suspected?'suspected_stall':states.includes('blocked')?'blocked':states.includes('working')?'working':states.includes('done')?'done':states.includes('idle')?'idle':'unknown';
+    const usageToday = usageTodayBySeat.get(seat.id);
+    if (usageToday && usageToday.requests > 0) {
+      seat.usage_today = usageToday;
+    }
+
+    const a = assigned.get(seat.id);
+    if (!a) continue;
+
+    seat.sessions = [...a.sessions.values()].includes('unknown')
+      ? null
+      : [...a.sessions.values()].filter(s => ['working', 'waiting_human', 'blocked'].includes(s)).length;
+    seat.needs_you = a.needs.size || a.states.size ? a.needs.size : null;
+
+    const tokens = [...latestUsage.values()].filter(u => u.seat === seat.id);
+    const totalTokens = tokens.length ? tokens.reduce((sum, u) => sum + u.tokens, 0) : null;
+    seat.usage_tokens = totalTokens !== null && Number.isFinite(totalTokens) ? (Object.is(totalTokens, -0) ? 0 : totalTokens) : null;
+
+    const states = [...a.states.values()];
+    const health = sourcesById.get(a.source);
+    const error = health && ['incompatible', 'degraded'].includes(health.state) && (!health.last_success_at || health.last_success_at <= at);
+    const suspected =
+      states.includes('working') &&
+      health?.state === 'ok' &&
+      !stale(health.last_success_at, health.poll_ms, atMs) &&
+      atMs - Date.parse(a.lastAt) > 300_000;
+    seat.state = a.needs.size
+      ? 'waiting_human'
+      : error
+        ? 'source_error'
+        : suspected
+          ? 'suspected_stall'
+          : states.includes('blocked')
+            ? 'blocked'
+            : states.includes('working')
+              ? 'working'
+              : states.includes('done')
+                ? 'done'
+                : states.includes('idle')
+                  ? 'idle'
+                  : 'unknown';
+
+    if (a.latestProjectName !== null) seat.project_name = a.latestProjectName;
+    const seatTitle = a.liveTaskTitle ?? a.latestTaskTitle;
+    if (seatTitle !== null) seat.task_title = seatTitle;
+    if (a.latestSummary !== null) seat.summary = a.latestSummary;
   }
-  const active=links.filter(l=>l.valid_from<=at&&(!l.valid_to||l.valid_to>at));
-  const idFor=(type:string,id:string):string|null=>{
-    if(type==='project')return `project:${id}`;
-    if(type==='seat')return `seat:${id}`;
-    const choices=itemIndex.get(`${type}:${id}`);
-    return choices?.size===1?[...choices][0]:null;
+
+  const active = links.filter(l => l.valid_from <= at && (!l.valid_to || l.valid_to > at));
+  const idFor = (type: string, id: string): string | null => {
+    if (type === 'project') return `project:${id}`;
+    if (type === 'seat') return `seat:${id}`;
+    const choices = itemIndex.get(`${type}:${id}`);
+    return choices?.size === 1 ? [...choices][0] : null;
   };
   for (const l of active) {
-    if (l.relation!=='dependency'&&l.relation!=='message') continue;
-    const from=idFor(l.from_type,l.from_id),to=idFor(l.to_type,l.to_id);
-    if (!from||!to||!nodes.has(from)||!nodes.has(to)) {if(l.evidence_ref)unlinked.push({event_id:l.evidence_ref,reason:'关系端点缺失或跨项目存在歧义'});continue;}
-    edges.push({id:l.link_id,from,to,kind:l.confidence==='exact'?l.relation:'inferred',confidence:l.confidence,evidence_ref:typeof l.evidence_ref==='string'?l.evidence_ref:null});
+    if (l.relation !== 'dependency' && l.relation !== 'message') continue;
+    const from = idFor(l.from_type, l.from_id);
+    const to = idFor(l.to_type, l.to_id);
+    if (!from || !to || !nodes.has(from) || !nodes.has(to)) {
+      if (l.evidence_ref) unlinked.push({ event_id: l.evidence_ref, reason: '关系端点缺失或跨项目存在歧义' });
+      continue;
+    }
+    edges.push({
+      id: l.link_id,
+      from,
+      to,
+      kind: l.confidence === 'exact' ? l.relation : 'inferred',
+      confidence: l.confidence,
+      evidence_ref: typeof l.evidence_ref === 'string' ? l.evidence_ref : null,
+    });
   }
   const health: SourceHealth[] = sources.map(s => {
     const pollMs = typeof s.poll_ms === 'number' && Number.isFinite(s.poll_ms) ? s.poll_ms : 0;
@@ -234,7 +757,7 @@ export function project(events: EventRow[], links: LinkRow[], sources: SourceHea
     seats,
     nodes: layout([...nodes.values()], edges),
     edges,
-    events: filtered.map(sanitizeEventRow),
+    events: projectedEvents,
     sources: health,
     links: links.map(sanitizeLinkRow),
     unlinked,
