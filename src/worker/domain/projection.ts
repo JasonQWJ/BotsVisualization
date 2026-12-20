@@ -12,6 +12,7 @@ import {
   type SeatView,
   type Snapshot,
   type SourceHealth,
+  type TimelineKind,
   type UsageToday,
 } from '../../protocol';
 import {
@@ -507,7 +508,7 @@ export function project(
     source: string;
     latestTaskTitle: string | null;
     latestSummary: string | null;
-    latestTitleFromMilestone: boolean;
+    latestSummaryKind: TimelineKind | null;
     latestProjectName: string | null;
   };
 
@@ -560,7 +561,7 @@ export function project(
           source: e.source_instance,
           latestTaskTitle: null,
           latestSummary: null,
-          latestTitleFromMilestone: false,
+          latestSummaryKind: null,
           latestProjectName: null,
         };
         assigned.set(resolution.seat, a);
@@ -606,13 +607,29 @@ export function project(
       const hasSummary = typeof e.summary === 'string' && e.summary.length > 0;
       const hasTitle = typeof e.task_title === 'string' && e.task_title.length > 0;
       if (hasSummary) {
+        if (!hasTitle && a.latestSummaryKind === 'completed' && e.event_kind !== 'completed') {
+          a.latestTaskTitle = null;
+        }
         a.latestSummary = e.summary!;
+        a.latestSummaryKind = e.event_kind ?? null;
         if (hasTitle) {
           a.latestTaskTitle = e.task_title!;
-          a.latestTitleFromMilestone = true;
         }
-      } else if (hasTitle && !resolvedTitleInfo.fromLive && !a.latestTitleFromMilestone) {
-        a.latestTaskTitle = e.task_title!;
+      } else if (hasTitle) {
+        const canAdvanceWithLive =
+          resolvedTitleInfo.fromLive &&
+          (a.latestSummary === null ||
+            (a.latestSummaryKind === 'completed' && state === 'working'));
+        if (!resolvedTitleInfo.fromLive || canAdvanceWithLive) {
+          if (
+            e.task_title !== a.latestTaskTitle ||
+            (a.latestSummaryKind === 'completed' && state === 'working')
+          ) {
+            a.latestSummary = null;
+            a.latestSummaryKind = null;
+          }
+          a.latestTaskTitle = e.task_title!;
+        }
       }
       if (typeof e.project_name === 'string' && e.project_name.length > 0) {
         a.latestProjectName = e.project_name;
@@ -730,12 +747,20 @@ export function project(
                   ? 'idle'
                   : 'unknown';
 
-    if (a.latestTaskTitle === null && allowLiveTitles) {
+    if (
+      allowLiveTitles &&
+      ((a.latestTaskTitle === null && a.latestSummary === null) ||
+        (a.latestSummaryKind === 'completed' && seat.state === 'working'))
+    ) {
       for (const [sid, st] of a.sessions) {
         if (st !== 'working' && st !== 'waiting_human' && st !== 'blocked') continue;
         const fallbackLive = sanitizeDisplayText(recordGet(metadata?.liveTaskTitlesBySessionId, sid));
         if (fallbackLive !== null) {
           a.latestTaskTitle = fallbackLive;
+          if (a.latestSummaryKind === 'completed') {
+            a.latestSummary = null;
+            a.latestSummaryKind = null;
+          }
           break;
         }
       }

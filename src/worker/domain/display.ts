@@ -21,7 +21,8 @@ const INLINE_SECRET_RE =
 const PROJECT_SECRET_RE =
   /(?:bearer\s+|(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|passwd|secret|auth[_-]?token)\s*[:=]|gh[opusr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]+)/i;
 const MD_FILE_LINK_RE = /\[([^\]]+)\]\(\s*file:\/\/[^)]*\)/gi;
-const FILE_URI_RE = /file:\/\/[^\s,;:'")\]}>，；：）】]*/gi;
+const FILE_URI_RE =
+  /file:\/\/(?:(?:localhost)?\/*[A-Za-z]:[\\/])?[^\s,;:'")\]}>，；：）】]*/gi;
 const UNIX_ROOT_PATH_RE =
   /\/+(?:Users|home|private|var|tmp|opt|etc|Applications|Volumes|Library|System)\/[^\s,;:'")\]}>，；：）】]*/g;
 const UNIX_MULTI_PATH_RE =
