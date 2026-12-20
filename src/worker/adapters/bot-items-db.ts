@@ -7,7 +7,7 @@ import {
   type LinkRow,
   type SeatId,
 } from '../../protocol';
-import { applyEventDisplayFields, sanitizeDisplayText } from '../domain/display';
+import { applyEventDisplayFields, sanitizeDisplayText, sanitizeProjectName } from '../domain/display';
 import { openReadOnly, probe } from './schema-probe';
 import { safeIdentifier, type Cursor } from './paged-sqlite';
 
@@ -28,6 +28,11 @@ export interface OrcaBotItemsProfile {
   dispatchProjectMap?: Record<string, string>;
 }
 
+export interface BotItemProjectRef {
+  projectId: string;
+  projectName?: string;
+}
+
 export interface BotItemsScanResult {
   fingerprint: string;
   events: EventRow[];
@@ -35,10 +40,14 @@ export interface BotItemsScanResult {
   links: LinkRow[];
   nextCursor: BotItemsMultiCursor | null;
   hasMore: boolean;
+  itemProjects?: Record<string, BotItemProjectRef>;
 }
 
 const SAFE_ID_RE = /^[\w.:-]{1,160}$/;
 const SAFE_ENUM_RE = /^[A-Za-z0-9_.-]{1,64}$/;
+const PR_REF_RE = /^[A-Za-z0-9_.-]{1,100}\/([A-Za-z0-9_.-]{1,80})#\d+$/;
+const FORGE_URL_PATH_RE =
+  /^\/[A-Za-z0-9_.-]{1,100}\/([A-Za-z0-9_.-]{2,80}?)(?:\.git)?\/(?:-\/)?(?:pull|pulls|issues|merge_requests|commit|commits|tree|blob|compare)(?:\/|$)/i;
 const MAX_BATCH_EVENTS = 500;
 const MAX_BATCH_BYTES = 200 * 1024;
 const MAX_SAFE_EPOCH_MS = 8.64e15;
@@ -211,11 +220,39 @@ interface ItemMeta {
   status: string | null;
 }
 
+function extractRepoFromPrRef(ref: unknown): string | null {
+  if (typeof ref !== 'string' || ref.length === 0 || ref.length > 256) return null;
+  const match = PR_REF_RE.exec(ref.trim());
+  if (!match) return null;
+  const clean = sanitizeProjectName(match[1]);
+  if (!clean || clean.length < 2 || !SAFE_ID_RE.test(clean)) return null;
+  return clean;
+}
+
+function extractRepoFromForgeUrl(ref: unknown): string | null {
+  if (typeof ref !== 'string' || ref.length === 0 || ref.length > 1024) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(ref.trim());
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  if (parsed.username || parsed.password) return null;
+  const match = FORGE_URL_PATH_RE.exec(parsed.pathname);
+  if (!match) return null;
+  const clean = sanitizeProjectName(match[1]);
+  if (!clean || !SAFE_ID_RE.test(clean)) return null;
+  return clean;
+}
+
 interface ItemLinksSummary {
   dispatchIds: string[];
   prCount: number;
   automationCount: number;
   urlCount: number;
+  prRepo: string | null;
+  urlRepo: string | null;
 }
 
 interface ItemWaitingSummary {
@@ -317,7 +354,14 @@ export async function scanBotItems(
         if (!uid) continue;
         let summary = itemLinksMap.get(uid);
         if (!summary) {
-          summary = { dispatchIds: [], prCount: 0, automationCount: 0, urlCount: 0 };
+          summary = {
+            dispatchIds: [],
+            prCount: 0,
+            automationCount: 0,
+            urlCount: 0,
+            prRepo: null,
+            urlRepo: null,
+          };
           itemLinksMap.set(uid, summary);
         }
         const kind = typeof r.kind === 'string' ? r.kind.trim().toLowerCase() : '';
@@ -328,11 +372,30 @@ export async function scanBotItems(
           }
         } else if (kind === 'pr') {
           summary.prCount += 1;
+          if (!summary.prRepo) summary.prRepo = extractRepoFromPrRef(r.ref);
         } else if (kind === 'automation') {
           summary.automationCount += 1;
         } else if (kind === 'url') {
           summary.urlCount += 1;
+          if (!summary.urlRepo) summary.urlRepo = extractRepoFromForgeUrl(r.ref);
         }
+      }
+    }
+
+    const itemProjects: Record<string, BotItemProjectRef> = {};
+    for (const [uid, summary] of itemLinksMap) {
+      const dispatchProj = safeProjectIdForDispatch(
+        summary.dispatchIds[0],
+        profile.dispatchProjectMap,
+      );
+      const repoName = summary.prRepo ?? summary.urlRepo;
+      if (dispatchProj) {
+        const cleanProjName = repoName ?? sanitizeProjectName(dispatchProj);
+        itemProjects[uid] = cleanProjName
+          ? { projectId: dispatchProj, projectName: cleanProjName }
+          : { projectId: dispatchProj };
+      } else if (repoName) {
+        itemProjects[uid] = { projectId: repoName, projectName: repoName };
       }
     }
 
@@ -453,7 +516,10 @@ export async function scanBotItems(
           const seat = validBotSeat(ownerBotId, profile.botSeatMap);
           const linkSummary = itemLinksMap.get(itemUid);
           const dispatchId = linkSummary?.dispatchIds[0];
-          const projectId = safeProjectIdForDispatch(dispatchId, profile.dispatchProjectMap);
+          const dispatchProjectId = safeProjectIdForDispatch(dispatchId, profile.dispatchProjectMap);
+          const linkRepoName = linkSummary?.prRepo ?? linkSummary?.urlRepo ?? null;
+          const projectId = dispatchProjectId ?? (linkRepoName ?? undefined);
+          const projectName = linkRepoName;
           const taskTitle = meta?.title ?? null;
 
           const transition =
@@ -486,6 +552,7 @@ export async function scanBotItems(
                   ...(kind === 'status' && toNorm ? { state: toNorm.state } : {}),
                 }),
             ...(taskTitle ? { task_title: taskTitle } : {}),
+            ...(projectName ? { project_name: projectName } : {}),
           };
 
           const eventType =
@@ -515,7 +582,7 @@ export async function scanBotItems(
               confidence: 'exact',
               source_version: profile.fingerprint,
             },
-            { taskTitle },
+            { taskTitle, ...(projectName ? { projectName } : {}) },
           );
 
           if (!tryPush(event, rowLinks)) {
@@ -597,7 +664,10 @@ export async function scanBotItems(
           const taskTitle = sanitizeDisplayText(row.title);
           const linkSummary = itemLinksMap.get(safeItemId);
           const dispatchId = linkSummary?.dispatchIds[0];
-          const projectId = safeProjectIdForDispatch(dispatchId, profile.dispatchProjectMap);
+          const dispatchProjectId = safeProjectIdForDispatch(dispatchId, profile.dispatchProjectMap);
+          const linkRepoName = linkSummary?.prRepo ?? linkSummary?.urlRepo ?? null;
+          const projectId = dispatchProjectId ?? (linkRepoName ?? undefined);
+          const projectName = linkRepoName;
           const waitSummary = waitingAsksMap.get(safeItemId);
           const itemNumber = safeNonNegInt(row.number);
           const version = safeNonNegInt(row.version);
@@ -637,6 +707,7 @@ export async function scanBotItems(
             ...(linkSummary && linkSummary.urlCount > 0 ? { url_link_count: linkSummary.urlCount } : {}),
             ...(assigneeKind ? { assignee_kind: assigneeKind } : {}),
             ...(taskTitle ? { task_title: taskTitle } : {}),
+            ...(projectName ? { project_name: projectName } : {}),
           };
 
           const sourceTime =
@@ -663,7 +734,7 @@ export async function scanBotItems(
               confidence: 'exact',
               source_version: profile.fingerprint,
             },
-            { taskTitle },
+            { taskTitle, ...(projectName ? { projectName } : {}) },
           );
 
           if (!tryPush(event, rowLinks)) {
@@ -685,6 +756,7 @@ export async function scanBotItems(
       reason: 'ok',
       nextCursor: { kind: 'bot_items_v1', tables: nextTables },
       hasMore,
+      ...(Object.keys(itemProjects).length > 0 ? { itemProjects } : {}),
     };
   } finally {
     db.close();

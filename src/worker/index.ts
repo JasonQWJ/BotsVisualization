@@ -92,7 +92,7 @@ const MAX_PROFILE_BYTES = 16384;
 const MAX_MAP_ENTRIES = 128;
 const BASELINE_INTERVAL_MS = 5 * 60 * 1000;
 const HOST_METADATA_REFRESH_MS = 15_000;
-const MAX_AGENT_WORKSPACES = 16;
+const MAX_AGENT_WORKSPACES = 32;
 const USAGE_LOOKBACK_MS = 48 * 3600 * 1000;
 const SNAPSHOT_PAGE_MARGIN_BYTES = 32 * 1024;
 const MIN_EVENTS_BUDGET_BYTES = 128 * 1024;
@@ -118,6 +118,8 @@ let lastHostMetadataAt = 0;
 let lastHostMetadataSig = '';
 let hostMetadataCache: HostMetadataSnapshot = {};
 let workspaceToProjectIdCache = new Map<string, string>();
+let botItemProjectsCache: Record<string, { projectId: string; projectName?: string }> = {};
+let lastBotItemProjectsSig = '';
 let version = 0;
 let activity: Activity = 'unknown';
 
@@ -357,15 +359,34 @@ function scoreAndBudgetLinks(
     const toKey = `${link.to_type}:${link.to_id}`;
     const fromSeat = link.from_type === 'seat';
     const toSeat = link.to_type === 'seat';
-    const fromInKept = keptEntityKeys.has(fromKey);
-    const toInKept = keptEntityKeys.has(toKey);
-    if (
+    const isDiagnosticAgyBinding =
+      link.relation === 'binding' &&
+      (link.to_type === 'agy_hash_dir' ||
+        link.to_type === 'agy_conversation' ||
+        link.from_type === 'agy_hash_dir' ||
+        link.from_type === 'agy_conversation');
+    const isSeatChainBinding =
       link.confidence === 'exact' &&
       link.relation === 'binding' &&
       Boolean(link.evidence_ref) &&
-      (fromSeat || toSeat)
-    ) {
-      score += 60;
+      (fromSeat ||
+        toSeat ||
+        (link.from_type === 'bot' && link.to_type === 'session') ||
+        (link.from_type === 'session' && link.to_type === 'bot'));
+    const isActiveRelation =
+      link.confidence === 'exact' &&
+      (link.relation === 'message' || link.relation === 'dependency') &&
+      Boolean(link.evidence_ref);
+    const fromInKept = keptEntityKeys.has(fromKey);
+    const toInKept = keptEntityKeys.has(toKey);
+    if (isSeatChainBinding) {
+      score += 80;
+    }
+    if (isActiveRelation) {
+      score += 70;
+    }
+    if (isDiagnosticAgyBinding) {
+      score -= 50;
     }
     if (fromInKept && toInKept) score += 50;
     else if (fromInKept || toInKept) score += 25;
@@ -822,8 +843,12 @@ export function buildSnapshot(
 }
 
 function snapshot(input?: SnapshotRequest) {
+  const effectiveMeta: HostMetadataSnapshot =
+    Object.keys(botItemProjectsCache).length > 0
+      ? { ...hostMetadataCache, itemProjectsByItemId: botItemProjectsCache }
+      : hostMetadataCache;
   return buildSnapshot(store, [...health.values()], version, now(), input, {
-    metadata: hostMetadataCache,
+    metadata: effectiveMeta,
   });
 }
 
@@ -844,8 +869,12 @@ export function saveCompactBaseline(
   const usageEvents = Number.isFinite(atMs)
     ? eventStore.usageEventsSince(new Date(atMs - USAGE_LOOKBACK_MS).toISOString(), at)
     : undefined;
+  const effectiveMeta: HostMetadataSnapshot =
+    Object.keys(botItemProjectsCache).length > 0
+      ? { ...hostMetadataCache, itemProjectsByItemId: botItemProjectsCache }
+      : hostMetadataCache;
   const projected = project(rawEvents, links, sources, at, snapshotVersion, {
-    metadata: mergeIgnoredProjectMetadata(hostMetadataCache, eventStore),
+    metadata: mergeIgnoredProjectMetadata(effectiveMeta, eventStore),
     usageEvents,
   });
   const compact = {
@@ -898,6 +927,21 @@ function clearHostMetadataCache() {
   lastHostMetadataSig = '';
   hostMetadataCache = {};
   workspaceToProjectIdCache = new Map<string, string>();
+  botItemProjectsCache = {};
+  lastBotItemProjectsSig = '';
+}
+
+function isRawWorkspaceId(x: unknown): x is string {
+  return typeof x === 'string' && x.length > 0 && x.length <= 1024 && !CONTROL_CHAR.test(x);
+}
+
+function extractWorkspaceProjectPrefix(rawId: unknown): string | null {
+  if (typeof rawId !== 'string') return null;
+  const sep = rawId.indexOf('::');
+  if (sep <= 0) return null;
+  const prefix = rawId.slice(0, sep);
+  if (prefix.startsWith('folder:')) return null;
+  return safeText(prefix);
 }
 
 function sortedEntries(map: Readonly<Record<string, string>> | undefined): [string, string][] {
@@ -960,7 +1004,7 @@ function isBotHomeEntry(
   entry: Record<string, unknown>,
   configuredBotNames: ReadonlySet<string>,
 ): boolean {
-  if (isBotHomePath(entry.path)) return true;
+  if (isBotHomePath(entry.path ?? entry.rootPath ?? entry.directory)) return true;
   const isFolder =
     entry.kind === 'folder' || (typeof entry.id === 'string' && entry.id.startsWith('folder:'));
   if (!isFolder || configuredBotNames.size === 0) return false;
@@ -999,6 +1043,7 @@ function crossMapProfileProjectNames(
   projectNamesByWorkspaceId: Record<string, string>,
   botHomeProjectIds: Set<string>,
   botHomeWorkspaceIds: ReadonlySet<string>,
+  botHomeRawWorkspaceIds: ReadonlySet<string>,
 ): void {
   try {
     const cfg = readConfig(source);
@@ -1010,17 +1055,35 @@ function crossMapProfileProjectNames(
         ? wsOrWorktreeId.slice(0, wsOrWorktreeId.indexOf('::'))
         : null;
       if (
+        botHomeRawWorkspaceIds.has(wsOrWorktreeId) ||
         botHomeWorkspaceIds.has(wsOrWorktreeId) ||
-        (prefix !== null && botHomeWorkspaceIds.has(prefix))
+        (prefix !== null &&
+          (botHomeRawWorkspaceIds.has(prefix) ||
+            botHomeWorkspaceIds.has(prefix) ||
+            botHomeProjectIds.has(prefix)))
       ) {
         botHomeProjectIds.add(logicalProjectId);
         continue;
       }
-      if (Object.prototype.hasOwnProperty.call(projectNamesById, logicalProjectId)) continue;
       const candidate =
         projectNamesByWorkspaceId[wsOrWorktreeId] ??
-        (prefix !== null ? projectNamesByWorkspaceId[prefix] : undefined);
-      if (candidate) projectNamesById[logicalProjectId] = candidate;
+        (prefix !== null
+          ? (projectNamesById[prefix] ?? projectNamesByWorkspaceId[prefix])
+          : undefined);
+      if (candidate) {
+        if (!Object.prototype.hasOwnProperty.call(projectNamesById, logicalProjectId)) {
+          projectNamesById[logicalProjectId] = candidate;
+        }
+        if (
+          prefix !== null &&
+          !prefix.startsWith('folder:') &&
+          SAFE_TEXT_RE.test(prefix) &&
+          !botHomeProjectIds.has(prefix) &&
+          !Object.prototype.hasOwnProperty.call(projectNamesById, prefix)
+        ) {
+          projectNamesById[prefix] = candidate;
+        }
+      }
     }
   } catch {
     // Missing or invalid profile config never blocks host metadata refresh.
@@ -1048,6 +1111,7 @@ async function refreshHostMetadata(orca: Host, force = false): Promise<boolean> 
   const liveTaskTitlesByTerminalId: Record<string, string> = {};
   const botHomeProjectIds = new Set<string>();
   const botHomeWorkspaceIds = new Set<string>();
+  const botHomeRawWorkspaceIds = new Set<string>();
   const configuredBotNames = loadConfiguredBotDirNames();
   const wsToProjId = new Map<string, string>();
   const workspaceIds: string[] = [];
@@ -1081,25 +1145,28 @@ async function refreshHostMetadata(orca: Host, force = false): Promise<boolean> 
       if (isPlainObject(raw) && Array.isArray(raw.workspaces)) {
         for (const ws of raw.workspaces) {
           if (!isPlainObject(ws)) continue;
-          const wsId = safeText(ws.id);
-          const projId = safeText(ws.projectId);
-          // Keep polling agents.list for bot-home workspaces so live task titles still flow.
-          if (wsId && workspaceIds.length < MAX_AGENT_WORKSPACES) workspaceIds.push(wsId);
+          const rawWsId = isRawWorkspaceId(ws.id) ? ws.id : null;
+          const safeWsId = safeText(ws.id);
+          const projId = safeText(ws.projectId) ?? extractWorkspaceProjectPrefix(rawWsId);
+          // Keep polling agents.list for bot-home and git worktree workspaces so live task titles still flow.
+          if (rawWsId && workspaceIds.length < MAX_AGENT_WORKSPACES) workspaceIds.push(rawWsId);
           if ((projId && botHomeProjectIds.has(projId)) || isBotHomeEntry(ws, configuredBotNames)) {
-            if (wsId) botHomeWorkspaceIds.add(wsId);
+            if (rawWsId) botHomeRawWorkspaceIds.add(rawWsId);
+            if (safeWsId) botHomeWorkspaceIds.add(safeWsId);
             if (projId) botHomeProjectIds.add(projId);
             continue;
           }
           const wsProjectName = sanitizeProjectName(ws.project);
           const wsName = sanitizeProjectName(ws.name);
-          if (wsId && projId) wsToProjId.set(wsId, projId);
+          if (rawWsId && projId) wsToProjId.set(rawWsId, projId);
+          if (safeWsId && projId) wsToProjId.set(safeWsId, projId);
           const resolvedName =
             (projId && Object.prototype.hasOwnProperty.call(projectNamesById, projId)
               ? projectNamesById[projId]
               : null) ??
             wsProjectName ??
             wsName;
-          if (wsId && resolvedName) projectNamesByWorkspaceId[wsId] = resolvedName;
+          if (safeWsId && resolvedName) projectNamesByWorkspaceId[safeWsId] = resolvedName;
           if (projId && resolvedName && !Object.prototype.hasOwnProperty.call(projectNamesById, projId)) {
             projectNamesById[projId] = resolvedName;
           }
@@ -1117,6 +1184,7 @@ async function refreshHostMetadata(orca: Host, force = false): Promise<boolean> 
     projectNamesByWorkspaceId,
     botHomeProjectIds,
     botHomeWorkspaceIds,
+    botHomeRawWorkspaceIds,
   );
   crossMapProfileProjectNames(
     'session_domain',
@@ -1125,6 +1193,7 @@ async function refreshHostMetadata(orca: Host, force = false): Promise<boolean> 
     projectNamesByWorkspaceId,
     botHomeProjectIds,
     botHomeWorkspaceIds,
+    botHomeRawWorkspaceIds,
   );
 
   for (const pid of botHomeProjectIds) delete projectNamesById[pid];
@@ -1172,7 +1241,10 @@ async function refreshHostMetadata(orca: Host, force = false): Promise<boolean> 
     nextMeta.ignoredProjectIds = [...botHomeProjectIds].sort();
   }
   if (botHomeWorkspaceIds.size > 0) {
-    nextMeta.ignoredWorkspaceIds = [...botHomeWorkspaceIds].sort();
+    const safeIgnored = [...botHomeWorkspaceIds].filter(id => safeText(id) !== null).sort();
+    if (safeIgnored.length > 0) {
+      nextMeta.ignoredWorkspaceIds = safeIgnored;
+    }
   }
   const nextSig = hostMetadataSignature(nextMeta);
   const changed = nextSig !== lastHostMetadataSig;
@@ -1511,7 +1583,19 @@ async function scanOne(
       gate.accept();
       scheduler.success(name);
     }
-    if (out.inserted) publish(orca);
+    let itemProjectsChanged = false;
+    if (name === 'bot_items' && 'itemProjects' in result && result.itemProjects) {
+      const nextEntries = Object.keys(result.itemProjects)
+        .sort()
+        .map(k => [k, result.itemProjects![k].projectId, result.itemProjects![k].projectName ?? null]);
+      const nextSig = JSON.stringify(nextEntries);
+      if (nextSig !== lastBotItemProjectsSig) {
+        botItemProjectsCache = result.itemProjects;
+        lastBotItemProjectsSig = nextSig;
+        itemProjectsChanged = true;
+      }
+    }
+    if (out.inserted || itemProjectsChanged) publish(orca);
   } catch (e) {
     if ((e as { code?: string }).code === 'SCHEMA_MISMATCH') {
       gate.reject(signature);

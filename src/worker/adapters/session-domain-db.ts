@@ -259,10 +259,35 @@ function mapWorkspaceProject(
     workspaceProjectMap && Object.prototype.hasOwnProperty.call(workspaceProjectMap, workspaceId)
       ? workspaceProjectMap[workspaceId]
       : undefined;
-  const projectId =
+  let projectId =
     typeof mapped === 'string' && SAFE_ID_RE.test(mapped) && !mapped.includes('/') && !mapped.includes('\\')
       ? mapped
       : undefined;
+  if (!projectId) {
+    const sep = workspaceId.indexOf('::');
+    if (sep > 0) {
+      const prefix = workspaceId.slice(0, sep);
+      const prefixMapped =
+        workspaceProjectMap && Object.prototype.hasOwnProperty.call(workspaceProjectMap, prefix)
+          ? workspaceProjectMap[prefix]
+          : undefined;
+      if (
+        typeof prefixMapped === 'string' &&
+        SAFE_ID_RE.test(prefixMapped) &&
+        !prefixMapped.includes('/') &&
+        !prefixMapped.includes('\\')
+      ) {
+        projectId = prefixMapped;
+      } else if (
+        !prefix.startsWith('folder:') &&
+        SAFE_ID_RE.test(prefix) &&
+        !prefix.includes('/') &&
+        !prefix.includes('\\')
+      ) {
+        projectId = prefix;
+      }
+    }
+  }
   const safeWorkspaceId =
     SAFE_ID_RE.test(workspaceId) && !workspaceId.includes('/') && !workspaceId.includes('\\')
       ? workspaceId

@@ -20,8 +20,18 @@ export const HOST_HEALTH_POLL_MS = 30_000;
 const MAX_TRACKED_PANES = 2000;
 const MAX_SAFE_EPOCH_MS = 8.64e15;
 const SAFE_TEXT_RE = /^[\w.:-]{1,160}$/;
+const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
 const STATE_SET = new Set<string>(ALLOWED_HOST_STATES);
 const OUTCOME_SET = new Set<string>(ALLOWED_HOST_OUTCOMES);
+
+function extractSafeWorkspaceProjectPrefix(rawWorkspaceId: unknown): string | null {
+  if (typeof rawWorkspaceId !== 'string') return null;
+  const sep = rawWorkspaceId.indexOf('::');
+  if (sep <= 0) return null;
+  const prefix = rawWorkspaceId.slice(0, sep);
+  if (prefix.startsWith('folder:')) return null;
+  return safeText(prefix);
+}
 
 export interface NormalizeHostEventOptions {
   observedAt?: string;
@@ -81,11 +91,21 @@ export function normalizeHostEvent(
   const session = safeText(payload.sessionId);
   const paneKey = safeText(payload.paneKey);
   const terminal = safeText(payload.terminalId);
+  const rawWorkspace =
+    typeof payload.workspaceId === 'string' &&
+    payload.workspaceId.length > 0 &&
+    payload.workspaceId.length <= 1024 &&
+    !CONTROL_CHAR_RE.test(payload.workspaceId)
+      ? payload.workspaceId
+      : null;
   const workspace = safeText(payload.workspaceId);
   const workspaceListId = safeText(payload.workspaceListId);
   const explicitProject = safeText(payload.projectId);
+  const mappedProject =
+    (rawWorkspace ? safeText(options?.workspaceProjectMap?.get(rawWorkspace)) : null) ??
+    (workspace ? safeText(options?.workspaceProjectMap?.get(workspace)) : null);
   const projectId =
-    explicitProject ?? (workspace ? (options?.workspaceProjectMap?.get(workspace) ?? null) : null);
+    explicitProject ?? mappedProject ?? extractSafeWorkspaceProjectPrefix(rawWorkspace);
 
   let outcome: HostAgentOutcome | null = null;
   let stateStartedAtIso: string | null = null;

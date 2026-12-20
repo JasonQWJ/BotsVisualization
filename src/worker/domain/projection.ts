@@ -34,6 +34,7 @@ export interface ProjectionMetadata {
   capturedAt?: string;
   projectNamesById?: Readonly<Record<string, string>>;
   projectNamesByWorkspaceId?: Readonly<Record<string, string>>;
+  itemProjectsByItemId?: Readonly<Record<string, { projectId: string; projectName?: string }>>;
   liveTaskTitlesBySessionId?: Readonly<Record<string, string>>;
   liveTaskTitlesByTerminalId?: Readonly<Record<string, string>>;
   ignoredProjectIds?: readonly string[];
@@ -138,9 +139,18 @@ function sanitizePlainRecord<T extends object>(value: unknown): T {
   return {} as T;
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 function sanitizeEventRow(
   e: EventRow,
-  overrides?: { projectName?: string | null; taskTitle?: string | null; stripProjectId?: boolean },
+  overrides?: {
+    projectName?: string | null;
+    taskTitle?: string | null;
+    stripProjectId?: boolean;
+    inferredProjectId?: string | null;
+  },
 ): EventRow {
   const rawEntity = sanitizePlainRecord<Entities>(e.entity_json);
   let entityJson: Entities = rawEntity;
@@ -151,6 +161,16 @@ function sanitizeEventRow(
       (copied as Record<string, unknown>)[k] = v;
     }
     entityJson = copied;
+  } else if (
+    !overrides?.stripProjectId &&
+    !rawEntity.project_id &&
+    typeof overrides?.inferredProjectId === 'string' &&
+    overrides.inferredProjectId.length > 0
+  ) {
+    entityJson = {
+      ...rawEntity,
+      project_id: overrides.inferredProjectId,
+    };
   }
   const payloadRedacted = sanitizePlainRecord<Record<string, JsonValue>>(e.payload_redacted);
   if (
@@ -533,6 +553,61 @@ export function project(
     if (ent.dispatch_id) taskTitlesByDispatchId.set(ent.dispatch_id, cleanTitle);
   }
 
+  // Build deterministic non-bot project catalog for canonicalizing item-link & title project refs.
+  const knownNamesById = new Map<string, string>();
+  const canonicalByNameLower = new Map<string, { projectId: string; projectName: string }>();
+  const registerCatalogEntry = (pid: string, rawName: unknown) => {
+    if (!pid || botHomeProjectIds.has(pid) || pid.includes('/') || pid.includes('\\')) return;
+    const clean = sanitizeProjectName(rawName);
+    if (!clean || botHomeDirNames.has(clean.toLowerCase())) return;
+    if (!knownNamesById.has(pid)) knownNamesById.set(pid, clean);
+    const key = clean.toLowerCase();
+    if (!canonicalByNameLower.has(key)) {
+      canonicalByNameLower.set(key, { projectId: pid, projectName: clean });
+    }
+  };
+  for (const e of filtered) {
+    const ent = e.entity_json ?? {};
+    const payload = e.payload_redacted ?? {};
+    if (typeof ent.project_id !== 'string' || !ent.project_id || botHomeProjectIds.has(ent.project_id)) continue;
+    if (typeof payload.workspace_id === 'string' && botHomeWorkspaceIds.has(payload.workspace_id)) continue;
+    if (typeof payload.workspace_list_id === 'string' && botHomeWorkspaceIds.has(payload.workspace_list_id)) continue;
+    const rawName =
+      (typeof e.project_name === 'string' ? e.project_name : null) ??
+      (typeof payload.project_name === 'string' ? payload.project_name : null) ??
+      recordGet(metadata?.projectNamesById, ent.project_id);
+    if (rawName) registerCatalogEntry(ent.project_id, rawName);
+  }
+  if (metadata?.projectNamesById) {
+    for (const pid of Object.keys(metadata.projectNamesById).sort()) {
+      registerCatalogEntry(pid, metadata.projectNamesById[pid]);
+    }
+  }
+  const titleMatchers: { re: RegExp; entry: { projectId: string; projectName: string } }[] = [];
+  const sortedCatalogEntries = [...canonicalByNameLower.values()].sort(
+    (a, b) =>
+      b.projectName.length - a.projectName.length ||
+      (a.projectId < b.projectId ? -1 : a.projectId > b.projectId ? 1 : 0),
+  );
+  for (const entry of sortedCatalogEntries) {
+    if (botHomeDirNames.has(entry.projectName.toLowerCase())) continue;
+    const isAscii = /^[\x00-\x7F]+$/.test(entry.projectName);
+    const escaped = escapeRegExp(entry.projectName);
+    if (isAscii) {
+      if (entry.projectName.length < 3) continue;
+      titleMatchers.push({
+        re: new RegExp(
+          `(?<![A-Za-z0-9_])${escaped}(?![A-Za-z0-9_])`,
+          entry.projectName.length >= 4 ? 'i' : '',
+        ),
+        entry,
+      });
+    } else {
+      if (Array.from(entry.projectName).length < 2) continue;
+      titleMatchers.push({ re: new RegExp(escaped), entry });
+    }
+  }
+
   const lookupProjectName = (
     event: EventRow,
     ent: Entities,
@@ -552,6 +627,7 @@ export function project(
       typeof event.project_name === 'string' ? event.project_name : null,
       typeof payload.project_name === 'string' ? payload.project_name : null,
       recordGet(metadata?.projectNamesById, ent.project_id),
+      ent.project_id ? (knownNamesById.get(ent.project_id) ?? null) : null,
       recordGet(metadata?.projectNamesByWorkspaceId, payload.workspace_id),
       recordGet(metadata?.projectNamesByWorkspaceId, payload.workspace_list_id),
     ];
@@ -563,6 +639,74 @@ export function project(
       if (clean === null) continue;
       if (isFolderOrWs && botHomeDirNames.has(clean.toLowerCase())) continue;
       return clean;
+    }
+    return null;
+  };
+
+  const resolveInferredProject = (
+    event: EventRow,
+    ent: Entities,
+    payload: Record<string, JsonValue>,
+    stableTitle: string | null,
+  ): { projectId: string; projectName: string | null } | null => {
+    if (ent.project_id) return null;
+    if (event.type === 'gap' || event.type === 'usage') return null;
+    if (payload.workspace_kind === 'bot_home') return null;
+    if (typeof payload.workspace_id === 'string' && botHomeWorkspaceIds.has(payload.workspace_id)) {
+      return null;
+    }
+    if (
+      typeof payload.workspace_list_id === 'string' &&
+      botHomeWorkspaceIds.has(payload.workspace_list_id)
+    ) {
+      return null;
+    }
+    if (
+      event.source !== 'bot_items' &&
+      event.source !== 'orchestration' &&
+      !ent.item_id &&
+      !ent.task_id &&
+      !ent.dispatch_id
+    ) {
+      return null;
+    }
+
+    const itemProjects = metadata?.itemProjectsByItemId;
+    if (
+      ent.item_id &&
+      itemProjects &&
+      Object.prototype.hasOwnProperty.call(itemProjects, ent.item_id)
+    ) {
+      const ref = itemProjects[ent.item_id];
+      if (
+        ref &&
+        typeof ref.projectId === 'string' &&
+        ref.projectId.length > 0 &&
+        !ref.projectId.includes('/') &&
+        !ref.projectId.includes('\\') &&
+        !botHomeProjectIds.has(ref.projectId)
+      ) {
+        const refName =
+          sanitizeProjectName(ref.projectName) ?? knownNamesById.get(ref.projectId) ?? null;
+        if (!refName || !botHomeDirNames.has(refName.toLowerCase())) {
+          const canonical = refName ? canonicalByNameLower.get(refName.toLowerCase()) : undefined;
+          return {
+            projectId: canonical?.projectId ?? ref.projectId,
+            projectName: canonical?.projectName ?? refName,
+          };
+        }
+      }
+    }
+
+    if (stableTitle) {
+      for (const matcher of titleMatchers) {
+        if (matcher.re.test(stableTitle)) {
+          return {
+            projectId: matcher.entry.projectId,
+            projectName: matcher.entry.projectName,
+          };
+        }
+      }
     }
     return null;
   };
@@ -647,12 +791,24 @@ export function project(
     const rawEnt = rawEvent.entity_json ?? {};
     const rawPayload = rawEvent.payload_redacted ?? {};
     const stripProjectId = Boolean(rawEnt.project_id && botHomeProjectIds.has(rawEnt.project_id));
-    const resolvedProjectName = stripProjectId ? null : lookupProjectName(rawEvent, rawEnt, rawPayload);
     const resolvedTitleInfo = lookupTaskTitle(rawEvent, rawEnt, rawPayload);
+    const inferredProject =
+      !stripProjectId && !rawEnt.project_id
+        ? resolveInferredProject(
+            rawEvent,
+            rawEnt,
+            rawPayload,
+            resolvedTitleInfo.fromLive ? null : resolvedTitleInfo.title,
+          )
+        : null;
+    const resolvedProjectName = stripProjectId
+      ? null
+      : (inferredProject?.projectName ?? lookupProjectName(rawEvent, rawEnt, rawPayload));
     const e = sanitizeEventRow(rawEvent, {
       projectName: resolvedProjectName,
       taskTitle: resolvedTitleInfo.title,
       stripProjectId,
+      inferredProjectId: inferredProject?.projectId ?? null,
     });
     projectedEvents.push(e);
 
@@ -947,7 +1103,18 @@ export function project(
 
   const active = links.filter(l => l.valid_from <= at && (!l.valid_to || l.valid_to > at));
   const projectedEventIds = new Set(projectedEvents.map(e => e.event_id));
-  const idFor = (type: string, id: string, allowSeatFallback = false): string | null => {
+  const projectedEventProjectById = new Map<string, string>();
+  for (const ev of projectedEvents) {
+    if (typeof ev.entity_json.project_id === 'string' && ev.entity_json.project_id.length > 0) {
+      projectedEventProjectById.set(ev.event_id, ev.entity_json.project_id);
+    }
+  }
+  const idFor = (
+    type: string,
+    id: string,
+    allowSeatFallback = false,
+    preferredProjectId?: string,
+  ): string | null => {
     if (type === 'project') return `project:${id}`;
     if (type === 'seat') return `seat:${id}`;
     const choices = itemIndex.get(`${type}:${id}`);
@@ -962,9 +1129,22 @@ export function project(
     }
     if (choices.size === 1) return [...choices][0];
     // Unscoped ('_') + a single real project is not a cross-project conflict;
-    // two or more distinct real projects remain ambiguous (null).
+    // two or more distinct real projects remain ambiguous (null) unless message seat fallback applies.
     const scoped = [...choices].filter(nodeId => !nodeId.startsWith('item:_:'));
-    return scoped.length === 1 ? scoped[0] : null;
+    if (scoped.length === 1) return scoped[0];
+    if (allowSeatFallback && type === 'session') {
+      if (preferredProjectId) {
+        const preferred = `item:${encodeURIComponent(preferredProjectId)}:session:${id}`;
+        if (choices.has(preferred) && nodes.has(preferred)) {
+          return preferred;
+        }
+      }
+      const resolved = seatResolver.resolve([{ type: 'session', id }], false);
+      if (resolved.seat && nodes.has(`seat:${resolved.seat}`)) {
+        return `seat:${resolved.seat}`;
+      }
+    }
+    return null;
   };
   for (const l of active) {
     if (l.relation !== 'dependency' && l.relation !== 'message') continue;
@@ -972,8 +1152,11 @@ export function project(
       l.relation === 'message' &&
       l.confidence === 'exact' &&
       Boolean(l.evidence_ref && projectedEventIds.has(l.evidence_ref));
-    const from = idFor(l.from_type, l.from_id, allowSeatFallback);
-    const to = idFor(l.to_type, l.to_id, allowSeatFallback);
+    const preferredProjectId = l.evidence_ref
+      ? projectedEventProjectById.get(l.evidence_ref)
+      : undefined;
+    const from = idFor(l.from_type, l.from_id, allowSeatFallback, preferredProjectId);
+    const to = idFor(l.to_type, l.to_id, allowSeatFallback, preferredProjectId);
     if (!from || !to || !nodes.has(from) || !nodes.has(to)) {
       if (l.evidence_ref && projectedEventIds.has(l.evidence_ref)) {
         const k = `${l.evidence_ref}\0关系端点缺失或跨项目存在歧义`;
