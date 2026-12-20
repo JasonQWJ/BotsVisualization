@@ -11,6 +11,7 @@ import {
   type Snapshot,
 } from '../../protocol';
 import { resolveSeat } from '../../worker/domain/links';
+import { formatLocalDateTime } from '../human-display';
 
 export type GapCategory = 'retention' | 'capacity' | 'collector' | 'other';
 
@@ -1025,18 +1026,22 @@ export function buildEvidenceChain(params: {
   } = params;
 
   if (notOccurredYet) {
+    const atLocal = formatLocalDateTime(atIso) || atIso;
+    const futureLocal = futureObservedAt
+      ? formatLocalDateTime(futureObservedAt) || futureObservedAt
+      : null;
     return {
       sourceStage: {
         hasSource: false,
-        summary: futureObservedAt
-          ? `所选对象在当前回放时刻尚未产生记录（首次观测于 ${futureObservedAt}）`
+        summary: futureLocal
+          ? `所选对象在当前回放时刻尚未产生记录（首次观测于 ${futureLocal}）`
           : '所选对象在当前回放时刻尚未产生记录',
         instanceLabel: '实例: 尚未产生',
         eventMeta: futureLabel ? `对象: ${futureLabel}` : `选择项: ${selected ?? '未知'}`,
         evidenceTypeLabel: '当前回放时刻尚无生效事件',
         versionLabel: '版本指纹: —',
         healthLabel: '历史回放时刻来源健康不可重建',
-        timeNote: `当前回放时刻: ${atIso}`,
+        timeNote: `当前回放时刻: ${atLocal}`,
       },
       bindingStage: {
         entityTags: [],
@@ -1054,9 +1059,9 @@ export function buildEvidenceChain(params: {
         severity: 'unlinked',
         headline: '所选对象在当前回放时刻尚未产生记录',
         reasons: [
-          futureObservedAt
-            ? `首次记录产生于 ${futureObservedAt}，晚于当前回放时刻 ${atIso}。`
-            : `截至回放时刻 ${atIso} 尚未观测到该对象记录。`,
+          futureLocal
+            ? `首次记录产生于 ${futureLocal}，晚于当前回放时刻 ${atLocal}。`
+            : `截至回放时刻 ${atLocal} 尚未观测到该对象记录。`,
           '向后拖动回放时间轴或点击 LIVE 可查看其生效后的完整关联证据链。',
         ],
         conflictingSeats: [],
@@ -1113,7 +1118,7 @@ export function buildEvidenceChain(params: {
         evidenceTypeLabel: EVIDENCE_TYPE_LABELS[evidence.evidence_type] ?? evidence.evidence_type,
         versionLabel: `版本指纹: ${evidence.source_version ?? '未标记'}`,
         healthLabel,
-        timeNote: `观测于 ${evidence.observed_at}${evidence.source_time ? ` · 源时间 ${evidence.source_time}` : ' · 源时间未知'}`,
+        timeNote: `观测于 ${formatLocalDateTime(evidence.observed_at) || evidence.observed_at}${evidence.source_time ? ` · 源时间 ${formatLocalDateTime(evidence.source_time) || evidence.source_time}` : ' · 源时间未知'}`,
       }
     : {
         hasSource: false,
@@ -1219,7 +1224,7 @@ export function buildEvidenceChain(params: {
         ? `${primaryGap.badgeLabel} · 尚未恢复`
         : `${primaryGap.badgeLabel} · 数据缺失`,
       reasons: [
-        `区间: ${primaryGap.fromIso} → ${primaryGap.isOpen ? `${primaryGap.toIso}（持续中）` : primaryGap.toIso} (${formatDuration(primaryGap.durationMs)})`,
+        `区间: ${formatLocalDateTime(primaryGap.fromIso) || primaryGap.fromIso} → ${primaryGap.isOpen ? `${formatLocalDateTime(primaryGap.toIso) || primaryGap.toIso}（持续中）` : formatLocalDateTime(primaryGap.toIso) || primaryGap.toIso} (${formatDuration(primaryGap.durationMs)})`,
         ...(primaryGap.seqRange ? [`裁剪序号范围: ${primaryGap.seqRange}`] : []),
         primaryGap.detailLabel,
       ],

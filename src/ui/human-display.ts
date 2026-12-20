@@ -19,7 +19,8 @@ import {
 } from './telemetry';
 
 export type AvatarTone = 'gold' | 'purple' | 'blue' | 'teal' | 'pink' | 'gray';
-export type StatusTone = 'working' | 'waiting' | 'review' | 'muted';
+export type DisplaySeatState = SeatState | 'waiting';
+export type StatusTone = 'working' | 'waiting' | 'external_wait' | 'review' | 'muted';
 
 export interface SeatMeta {
   id: SeatId;
@@ -104,10 +105,11 @@ export interface ParallelWorkItem {
 export interface RoleCardModel {
   id: SeatId;
   meta: SeatMeta;
-  state: SeatState;
+  state: DisplaySeatState;
   statusLabel: string;
   statusTone: StatusTone;
   taskTitle: string;
+  hasExplicitTask: boolean;
   summary: string | null;
   projectLabel: string | null;
   projectIds: string[];
@@ -260,11 +262,86 @@ export function cleanHumanNodeLabel(
   return cleaned;
 }
 
-export function formatClockTime(iso: string | null | undefined): string {
-  if (!iso || typeof iso !== 'string') return '';
+let localDateTimeFormatter: Intl.DateTimeFormat | null | undefined;
+
+function getLocalDateTimeParts(
+  iso: string | null | undefined,
+): {
+  year: string;
+  month: string;
+  day: string;
+  hour: string;
+  minute: string;
+  second: string;
+} | null {
+  if (!iso || typeof iso !== 'string') return null;
   const ms = Date.parse(iso);
-  if (!Number.isFinite(ms)) return '';
-  return new Date(ms).toISOString().slice(11, 16);
+  if (!Number.isFinite(ms)) return null;
+  const date = new Date(ms);
+
+  if (localDateTimeFormatter === undefined) {
+    try {
+      localDateTimeFormatter = new Intl.DateTimeFormat(undefined, {
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hourCycle: 'h23',
+      });
+    } catch {
+      localDateTimeFormatter = null;
+    }
+  }
+
+  if (localDateTimeFormatter) {
+    try {
+      const parts = localDateTimeFormatter.formatToParts(date);
+      const map: Record<string, string> = {};
+      for (const part of parts) {
+        if (part.type !== 'literal') map[part.type] = part.value;
+      }
+      if (map.year && map.month && map.day && map.hour && map.minute && map.second) {
+        const hour = map.hour === '24' ? '00' : map.hour.padStart(2, '0');
+        return {
+          year: map.year,
+          month: map.month.padStart(2, '0'),
+          day: map.day.padStart(2, '0'),
+          hour,
+          minute: map.minute.padStart(2, '0'),
+          second: map.second.padStart(2, '0'),
+        };
+      }
+    } catch {
+      // Fallback to local Date getters below.
+    }
+  }
+
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return {
+    year: String(date.getFullYear()),
+    month: pad(date.getMonth() + 1),
+    day: pad(date.getDate()),
+    hour: pad(date.getHours()),
+    minute: pad(date.getMinutes()),
+    second: pad(date.getSeconds()),
+  };
+}
+
+export function formatClockTime(iso: string | null | undefined): string {
+  const p = getLocalDateTimeParts(iso);
+  return p ? `${p.hour}:${p.minute}` : '';
+}
+
+export function formatClockTimeWithSeconds(iso: string | null | undefined): string {
+  const p = getLocalDateTimeParts(iso);
+  return p ? `${p.hour}:${p.minute}:${p.second}` : '';
+}
+
+export function formatLocalDateTime(iso: string | null | undefined): string {
+  const p = getLocalDateTimeParts(iso);
+  return p ? `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}:${p.second}` : '';
 }
 
 function compareEventsAsc(a: EventRow, b: EventRow): number {
@@ -277,6 +354,106 @@ function compareEventsAsc(a: EventRow, b: EventRow): number {
 
 function isGapLikeEvent(event: EventRow): boolean {
   return event.evidence_type === 'gap' || event.type === 'gap' || event.event_kind === 'gap';
+}
+
+export function isHumanNeedsYouEvent(ev: EventRow): boolean {
+  if (isGapLikeEvent(ev)) return false;
+  const payload = ev.payload_redacted ?? {};
+  return (
+    ev.type === 'needs_you' ||
+    payload.state === 'waiting_human' ||
+    payload.status === 'needs_you' ||
+    payload.status === 'needs-you' ||
+    payload.to_status === 'needs_you' ||
+    payload.to_status === 'needs-you' ||
+    payload.item_status === 'needs_you' ||
+    payload.item_status === 'needs-you' ||
+    payload.has_question_event === true ||
+    ev.event_label === '等待你的决定' ||
+    (ev.type === 'decision' &&
+      payload.state !== 'waiting' &&
+      ev.event_label !== '等待外部条件')
+  );
+}
+
+export function isExternalWaitingEvent(ev: EventRow): boolean {
+  if (isGapLikeEvent(ev) || isHumanNeedsYouEvent(ev)) return false;
+  const payload = ev.payload_redacted ?? {};
+  const terminalOrActive = new Set([
+    'done',
+    'completed',
+    'cancelled',
+    'canceled',
+    'working',
+    'in_progress',
+    'blocked',
+  ]);
+  const statusStr = String(payload.status ?? payload.to_status ?? payload.item_status ?? '');
+  return (
+    payload.state === 'waiting' ||
+    payload.status === 'waiting' ||
+    payload.to_status === 'waiting' ||
+    payload.item_status === 'waiting' ||
+    ev.type === 'waiting' ||
+    ev.event_label === '等待外部条件' ||
+    ev.event_kind === 'decision' ||
+    (payload.has_wait_event === true && !terminalOrActive.has(statusStr))
+  );
+}
+
+export function deriveEventDisplayState(
+  ev: EventRow,
+  fallback: DisplaySeatState = 'unknown',
+): DisplaySeatState {
+  if (isHumanNeedsYouEvent(ev)) return 'waiting_human';
+  if (isExternalWaitingEvent(ev)) return 'waiting';
+  const payload = ev.payload_redacted ?? {};
+  if (
+    payload.state === 'blocked' ||
+    payload.state === 'failed' ||
+    payload.status === 'blocked' ||
+    payload.to_status === 'blocked' ||
+    payload.item_status === 'blocked' ||
+    ev.type === 'failure' ||
+    ev.type === 'blocked'
+  ) {
+    return 'blocked';
+  }
+  if (
+    payload.state === 'working' ||
+    payload.status === 'working' ||
+    payload.status === 'in_progress' ||
+    payload.to_status === 'working' ||
+    payload.item_status === 'working' ||
+    payload.item_event_kind === 'wait_ended' ||
+    ev.type === 'dispatch' ||
+    ev.type === 'retry'
+  ) {
+    return 'working';
+  }
+  if (
+    payload.state === 'done' ||
+    payload.status === 'done' ||
+    payload.status === 'completed' ||
+    payload.to_status === 'done' ||
+    payload.item_status === 'done' ||
+    ev.type === 'done' ||
+    ev.type === 'completed'
+  ) {
+    return 'done';
+  }
+  if (
+    payload.state === 'idle' ||
+    payload.status === 'planned' ||
+    payload.status === 'cancelled' ||
+    payload.status === 'canceled' ||
+    payload.to_status === 'cancelled' ||
+    payload.to_status === 'canceled' ||
+    payload.item_status === 'cancelled'
+  ) {
+    return 'idle';
+  }
+  return fallback;
 }
 
 export function classifyTimelineKind(event: EventRow): TimelineKind {
@@ -429,7 +606,8 @@ export function buildDisplaySnapshot(
     if (isReplay) return projSeat;
     const snapSeat = snapSeatById.get(projSeat.id);
     if (!snapSeat) return projSeat;
-    const useSnapState = snapSeat.state !== 'unknown' || projSeat.state === 'unknown';
+    const useSnapState =
+      (snapSeat.state as string) !== 'unknown' || (projSeat.state as string) === 'unknown';
     return {
       ...projSeat,
       state: useSnapState ? snapSeat.state : projSeat.state,
@@ -481,13 +659,15 @@ export function buildDisplaySnapshot(
 
 export function formatSeatStatus(
   seatId: SeatId,
-  state: SeatState,
+  state: DisplaySeatState,
   inReplayGap: boolean,
 ): { label: string; tone: StatusTone } {
   if (inReplayGap) return { label: '覆盖不足', tone: 'muted' };
   switch (state) {
     case 'waiting_human':
       return { label: '等待你', tone: 'waiting' };
+    case 'waiting':
+      return { label: '等待中', tone: 'external_wait' };
     case 'blocked':
       return { label: '受阻', tone: 'waiting' };
     case 'source_error':
@@ -509,22 +689,34 @@ export function formatSeatStatus(
   }
 }
 
-function fallbackTaskTitle(state: SeatState, inReplayGap: boolean): string {
+function fallbackTaskTitle(
+  seatId: SeatId,
+  state: DisplaySeatState,
+  inReplayGap: boolean,
+): string {
   if (inReplayGap) return '最后已知状态待覆盖补齐';
   switch (state) {
     case 'waiting_human':
       return '待确认事项';
+    case 'waiting':
+      return '等待外部条件推进';
     case 'working':
+      if (seatId === 'assistant') return '正在汇总范围与决策';
+      if (seatId === 'coordinator') return '正在拆分与调度任务';
+      if (seatId === 'qa') return '正在执行独立验收';
+      if (seatId === 'scout') return '正在执行只读探查';
+      return '正在推进当前分派工作';
     case 'blocked':
-    case 'done':
+      return '当前推进受阻';
     case 'suspected_stall':
-      return '待命名任务';
-    case 'idle':
-      return '当前无进行中任务';
+      return '近期暂无新进展记录';
     case 'source_error':
-      return '来源状态受限';
+      return '数据源状态受限';
+    case 'done':
+    case 'idle':
+    case 'unknown':
     default:
-      return '尚无已观测任务';
+      return '暂无进行中任务';
   }
 }
 
@@ -639,9 +831,68 @@ export function buildRoleCardModels(params: {
     };
     const seatNode = view.nodes.find(n => n.seat === seatId);
     const seatEvents = eventsBySeat.get(seatId) ?? [];
+
+    // Track per-entity latest state to cleanly distinguish external waits from human needs_you.
+    const entityStates = new Map<string, DisplaySeatState>();
+    for (const ev of seatEvents) {
+      if (isGapLikeEvent(ev) || ev.type === 'usage') continue;
+      const ent = ev.entity_json;
+      const entityKey = ent.item_id ?? ent.session_id ?? ent.task_id ?? ev.source_key;
+      const derived = deriveEventDisplayState(ev, 'unknown');
+      if (derived !== 'unknown') {
+        entityStates.set(entityKey, derived);
+      }
+    }
+    let humanNeedsEntityCount = 0;
+    let externalWaitEntityCount = 0;
+    let activeWorkOrBlockCount = 0;
+    for (const st of entityStates.values()) {
+      if (st === 'waiting_human') humanNeedsEntityCount += 1;
+      else if (st === 'waiting') externalWaitEntityCount += 1;
+      else if (st === 'working' || st === 'blocked') activeWorkOrBlockCount += 1;
+    }
+
+    const rawSeatState = seatView.state as string;
+    const seatItemStatus = (seatView as unknown as Record<string, unknown>).item_status;
+    let effectiveState: DisplaySeatState;
+    let effectiveNeedsYouCount: number;
+    if (
+      rawSeatState === 'waiting' ||
+      (seatItemStatus === 'waiting' &&
+        rawSeatState !== 'waiting_human' &&
+        (seatView.needs_you ?? 0) === 0)
+    ) {
+      effectiveState = 'waiting';
+      effectiveNeedsYouCount = 0;
+    } else if (rawSeatState === 'waiting_human') {
+      if (externalWaitEntityCount > 0 && humanNeedsEntityCount === 0) {
+        effectiveState = 'waiting';
+        effectiveNeedsYouCount = 0;
+      } else {
+        effectiveState = 'waiting_human';
+        effectiveNeedsYouCount =
+          humanNeedsEntityCount > 0 ? humanNeedsEntityCount : Math.max(1, seatView.needs_you ?? 0);
+      }
+    } else if (
+      externalWaitEntityCount > 0 &&
+      activeWorkOrBlockCount === 0 &&
+      !['working', 'blocked', 'source_error', 'suspected_stall'].includes(rawSeatState)
+    ) {
+      effectiveState = 'waiting';
+      effectiveNeedsYouCount = humanNeedsEntityCount;
+    } else {
+      effectiveState = seatView.state;
+      effectiveNeedsYouCount =
+        humanNeedsEntityCount > 0
+          ? humanNeedsEntityCount
+          : externalWaitEntityCount > 0
+            ? 0
+            : (seatView.needs_you ?? 0);
+    }
+
     const { label: statusLabel, tone: statusTone } = formatSeatStatus(
       seatId,
-      seatView.state,
+      effectiveState,
       inReplayGap,
     );
 
@@ -682,22 +933,12 @@ export function buildRoleCardModels(params: {
 
       const nodeMatch = [...taskNodesById.values()].find(n => eventMatchesNodeId(ev, n.id));
       const title =
-        cleanHumanText(ev.task_title, 48) ??
-        cleanHumanText(nodeMatch?.task_title, 48) ??
+        cleanHumanText(ev.task_title, 100) ??
+        cleanHumanText(nodeMatch?.task_title, 100) ??
         cleanHumanNodeLabel(nodeMatch?.label, 'task') ??
-        (pid ? projectNames.get(pid) ?? '未命名项目' : '待命名任务');
+        (pid ? projectNames.get(pid) ?? '未命名项目' : meta.roleSub);
       const pName = pid ? (projectNames.get(pid) ?? '未命名项目') : (cleanHumanText(ev.project_name, 48) ?? '未命名项目');
-      const rawState = ev.payload_redacted?.state;
-      const itemState: SeatState =
-        rawState === 'waiting' || rawState === 'waiting_human' || ev.type === 'needs_you'
-          ? 'waiting_human'
-          : rawState === 'blocked' || ev.type === 'failure'
-            ? 'blocked'
-            : rawState === 'done' || ev.type === 'done'
-              ? 'done'
-              : rawState === 'working' || ev.type === 'dispatch' || ev.type === 'retry'
-                ? 'working'
-                : seatView.state;
+      const itemState = deriveEventDisplayState(ev, effectiveState);
       const itemStatus = formatSeatStatus(seatId, itemState, inReplayGap);
 
       itemMap.set(key, {
@@ -721,7 +962,7 @@ export function buildRoleCardModels(params: {
 
     const latestEventWithTitle = [...seatEvents]
       .reverse()
-      .find(e => cleanHumanText(e.task_title, 48) !== null);
+      .find(e => cleanHumanText(e.task_title, 110) !== null);
     const latestEventWithSummary = [...seatEvents]
       .reverse()
       .find(e => cleanHumanText(e.summary, 140) !== null);
@@ -730,13 +971,14 @@ export function buildRoleCardModels(params: {
       .map(e => [...taskNodesById.values()].find(n => eventMatchesNodeId(e, n.id)))
       .find(Boolean);
 
-    const liveTaskTitle = !isReplay ? cleanHumanText(seatView.task_title, 60) : null;
-    const taskTitle =
+    const liveTaskTitle = !isReplay ? cleanHumanText(seatView.task_title, 110) : null;
+    const explicitTaskTitle =
       liveTaskTitle ??
-      cleanHumanText(latestEventWithTitle?.task_title, 60) ??
-      cleanHumanText(latestTaskNode?.task_title, 60) ??
-      cleanHumanNodeLabel(latestTaskNode?.label, 'task') ??
-      fallbackTaskTitle(seatView.state, inReplayGap);
+      cleanHumanText(latestEventWithTitle?.task_title, 110) ??
+      cleanHumanText(latestTaskNode?.task_title, 110) ??
+      cleanHumanNodeLabel(latestTaskNode?.label, 'task');
+    const hasExplicitTask = explicitTaskTitle !== null;
+    const taskTitle = explicitTaskTitle ?? fallbackTaskTitle(seatId, effectiveState, inReplayGap);
 
     const liveSummary = !isReplay ? cleanHumanText(seatView.summary, 140) : null;
     const summary =
@@ -766,16 +1008,19 @@ export function buildRoleCardModels(params: {
     let tagLabel: string | null = null;
     let tagTone: RoleCardModel['tagTone'] = null;
     if (!inReplayGap) {
-      if (seatView.state === 'waiting_human' || (seatView.needs_you ?? 0) > 0) {
+      if (effectiveState === 'waiting_human' || effectiveNeedsYouCount > 0) {
         tagLabel = '待你决定';
         tagTone = 'waiting';
-      } else if (seatView.state === 'blocked') {
+      } else if (effectiveState === 'blocked') {
         tagLabel = '推进受阻';
         tagTone = 'waiting';
+      } else if (effectiveState === 'waiting') {
+        tagLabel = '等待中';
+        tagTone = 'neutral';
       } else if (qaRoundValid !== null) {
         tagLabel = `QA ${qaRoundValid} / 2`;
         tagTone = 'review';
-      } else if (seatView.state === 'done') {
+      } else if (effectiveState === 'done') {
         tagLabel = '已完成';
         tagTone = 'review';
       }
@@ -786,10 +1031,11 @@ export function buildRoleCardModels(params: {
     return {
       id: seatId,
       meta,
-      state: seatView.state,
+      state: effectiveState,
       statusLabel,
       statusTone,
       taskTitle,
+      hasExplicitTask,
       summary,
       projectLabel,
       projectIds,
@@ -798,7 +1044,7 @@ export function buildRoleCardModels(params: {
       parallelCount,
       tagLabel,
       tagTone,
-      needsYouCount: seatView.needs_you ?? 0,
+      needsYouCount: effectiveNeedsYouCount,
       qaRound: qaRoundValid,
       qaApplicable: seatView.qa_applicable,
       selectId,
@@ -878,27 +1124,17 @@ export function buildProjectModels(params: {
     if (!evSeat) continue;
     const role = roleById.get(evSeat)!;
 
-    const rawState = ev.payload_redacted?.state;
-    const rowState: SeatState =
-      rawState === 'waiting' || rawState === 'waiting_human' || ev.type === 'needs_you'
-        ? 'waiting_human'
-        : rawState === 'blocked' || ev.type === 'failure'
-          ? 'blocked'
-          : rawState === 'done' || ev.type === 'done'
-            ? 'done'
-            : rawState === 'working' || ev.type === 'dispatch' || ev.type === 'retry'
-              ? 'working'
-              : role.state;
+    const rowState = deriveEventDisplayState(ev, role.state);
     const { label, tone } = formatSeatStatus(evSeat, rowState, inReplayGap);
 
     const taskNode = view.nodes.find(n => n.kind === 'task' && eventMatchesNodeId(ev, n.id));
     const taskTitle =
-      cleanHumanText(ev.task_title, 54) ??
-      cleanHumanText(taskNode?.task_title, 54) ??
+      cleanHumanText(ev.task_title, 100) ??
+      cleanHumanText(taskNode?.task_title, 100) ??
       cleanHumanNodeLabel(taskNode?.label, 'task') ??
       role.taskTitle;
 
-    if (rowState === 'waiting_human' || ev.type === 'needs_you') entry.needsYouCount += 1;
+    if (rowState === 'waiting_human' || isHumanNeedsYouEvent(ev)) entry.needsYouCount += 1;
     if (rowState === 'blocked') entry.hasBlocked = true;
     if (evSeat === 'qa' && role.qaRound !== null) entry.qaRound = role.qaRound;
 
@@ -1308,7 +1544,7 @@ export function buildAttentionItems(params: {
         ev =>
           !isGapLikeEvent(ev) &&
           resolveEventSeat(ev, links, atIso, resolveCache) === role.id &&
-          (classifyTimelineKind(ev) === 'decision' || classifyTimelineKind(ev) === 'blocked'),
+          (isDecision ? isHumanNeedsYouEvent(ev) : classifyTimelineKind(ev) === 'blocked'),
       );
 
     items.push({

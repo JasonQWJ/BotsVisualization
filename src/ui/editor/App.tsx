@@ -27,8 +27,12 @@ import {
   classifyTimelineKind,
   computeConnectedPath,
   formatClockTime,
+  formatClockTimeWithSeconds,
+  formatLocalDateTime,
   formatSeatStatus,
   getSeatMeta,
+  isExternalWaitingEvent,
+  isHumanNeedsYouEvent,
   type PanoramaConnector,
 } from '../human-display';
 import {
@@ -413,7 +417,10 @@ export function App() {
       return;
     }
     const box = body.getBoundingClientRect();
-    if (box.width < 680) {
+    if (
+      box.width < 420 ||
+      (typeof window !== 'undefined' && window.matchMedia('(max-width: 719px)').matches)
+    ) {
       setMeasuredPaths([]);
       return;
     }
@@ -457,7 +464,7 @@ export function App() {
           pulseX = (sx + tx) / 2;
           pulseY = (sy + ty) / 2 * 0.25 + lift * 0.75;
         } else {
-          const dx = Math.max(18, span * 0.42) * (leftToRight ? 1 : -1);
+          const dx = Math.max(10, Math.min(span * 0.46, 42)) * (leftToRight ? 1 : -1);
           d = `M ${sx.toFixed(1)} ${sy.toFixed(1)} C ${(sx + dx).toFixed(1)} ${sy.toFixed(1)}, ${(tx - dx).toFixed(1)} ${ty.toFixed(1)}, ${tx.toFixed(1)} ${ty.toFixed(1)}`;
           pulseX = 0.125 * sx + 0.375 * (sx + dx) + 0.375 * (tx - dx) + 0.125 * tx;
           pulseY = (sy + ty) / 2;
@@ -732,19 +739,23 @@ export function App() {
         selectedRole?.taskTitle ??
         kindEyebrow[kind] ??
         '进度记录';
+      const isExtWait = isExternalWaitingEvent(evidence);
+      const isHumanNeed = isHumanNeedsYouEvent(evidence);
       const rawState = evidence.payload_redacted?.state;
       const statusText = selectedRole
         ? selectedRole.statusLabel
-        : rawState === 'waiting' || rawState === 'waiting_human' || kind === 'decision'
-          ? '等待你'
-          : rawState === 'blocked' || kind === 'blocked'
-            ? '受阻'
-            : rawState === 'done' || kind === 'completed'
-              ? '已完成'
-              : formatSeatStatus(selectedSeatId ?? 'worker-a', 'working', inReplayGap).label;
+        : isExtWait
+          ? '等待中'
+          : isHumanNeed || rawState === 'waiting_human' || kind === 'decision'
+            ? '等待你'
+            : rawState === 'blocked' || kind === 'blocked'
+              ? '受阻'
+              : rawState === 'done' || kind === 'completed'
+                ? '已完成'
+                : formatSeatStatus(selectedSeatId ?? 'worker-a', 'working', inReplayGap).label;
 
       return {
-        eyebrow: kindEyebrow[kind] ?? '观测记录',
+        eyebrow: isExtWait ? '等待中' : isHumanNeed ? '待你决定' : (kindEyebrow[kind] ?? '观测记录'),
         title: rawTitle,
         lead:
           cleanHumanText(evidence.summary, 140) ??
@@ -1231,11 +1242,12 @@ export function App() {
 
                                 <button
                                   type="button"
-                                  className="task-link"
+                                  className={`task-link${r.hasExplicitTask ? '' : ' is-fallback'}`}
                                   data-testid={`role-task-${r.id}`}
+                                  title={r.hasExplicitTask ? r.taskTitle : undefined}
                                   onClick={() => setSelected(r.selectId)}
                                 >
-                                  {r.taskTitle}
+                                  <span className="task-link-text">{r.taskTitle}</span>
                                 </button>
 
                                 {r.projectLabel && (
@@ -1745,7 +1757,7 @@ export function App() {
             )}
           </div>
 
-          <div className="timeline-foot">
+          <div className={`timeline-foot${!activeCoverageHint && !paginationNotice ? ' is-empty' : ''}`}>
             <div className="coverage-hint" aria-live="polite">
               {activeCoverageHint}
             </div>
@@ -1944,9 +1956,9 @@ export function App() {
                   <dt>source_key</dt>
                   <dd>{evidence?.source_key ?? '—'}</dd>
                   <dt>源时间</dt>
-                  <dd>{evidence?.source_time ?? '—'}</dd>
+                  <dd>{evidence?.source_time ? (formatLocalDateTime(evidence.source_time) || evidence.source_time) : '—'}</dd>
                   <dt>观测时间</dt>
-                  <dd>{evidence?.observed_at ?? '—'}</dd>
+                  <dd>{evidence?.observed_at ? (formatLocalDateTime(evidence.observed_at) || evidence.observed_at) : '—'}</dd>
                   <dt>新鲜度</dt>
                   <dd>{freshnessText}</dd>
                   <dt>额度分母</dt>
@@ -1960,8 +1972,10 @@ export function App() {
                     <>
                       <dt>缺口区间</dt>
                       <dd>
-                        {primaryGap.fromIso} →{' '}
-                        {primaryGap.isOpen ? `${primaryGap.toIso}（持续中）` : primaryGap.toIso}（
+                        {formatLocalDateTime(primaryGap.fromIso) || primaryGap.fromIso} →{' '}
+                        {primaryGap.isOpen
+                          ? `${formatLocalDateTime(primaryGap.toIso) || primaryGap.toIso}（持续中）`
+                          : (formatLocalDateTime(primaryGap.toIso) || primaryGap.toIso)}（
                         {formatDuration(primaryGap.durationMs)}）
                       </dd>
                       <dt>缺口原因</dt>
@@ -2026,7 +2040,10 @@ export function App() {
                               </div>
                               <div className="link-meta">
                                 <span>
-                                  {item.link.valid_from} ~ {item.link.valid_to ?? '当前'}
+                                  {formatLocalDateTime(item.link.valid_from) || item.link.valid_from} ~{' '}
+                                  {item.link.valid_to
+                                    ? (formatLocalDateTime(item.link.valid_to) || item.link.valid_to)
+                                    : '当前'}
                                 </span>
                                 {item.link.evidence_ref && (
                                   <button
@@ -2125,7 +2142,7 @@ export function App() {
                           className="link-jump"
                           onClick={() => setSelected(g.event.event_id)}
                         >
-                          {g.badgeLabel} · {g.fromIso.slice(11, 19)}–{g.toIso.slice(11, 19)}
+                          {g.badgeLabel} · {formatClockTimeWithSeconds(g.fromIso)}–{formatClockTimeWithSeconds(g.toIso)}
                         </button>
                       </li>
                     ))}
