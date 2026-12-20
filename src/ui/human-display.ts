@@ -1058,23 +1058,9 @@ export function buildRoleCardModels(params: {
 
     let tagLabel: string | null = null;
     let tagTone: RoleCardModel['tagTone'] = null;
-    if (!inReplayGap) {
-      if (effectiveState === 'waiting_human' || effectiveNeedsYouCount > 0) {
-        tagLabel = '待你决定';
-        tagTone = 'waiting';
-      } else if (effectiveState === 'blocked') {
-        tagLabel = '推进受阻';
-        tagTone = 'waiting';
-      } else if (effectiveState === 'waiting') {
-        tagLabel = '等待中';
-        tagTone = 'neutral';
-      } else if (qaRoundValid !== null) {
-        tagLabel = `QA ${qaRoundValid} / 2`;
-        tagTone = 'review';
-      } else if (effectiveState === 'done') {
-        tagLabel = '已完成';
-        tagTone = 'review';
-      }
+    if (!inReplayGap && (effectiveState === 'waiting_human' || effectiveNeedsYouCount > 0)) {
+      tagLabel = '待你决定';
+      tagTone = 'waiting';
     }
 
     const selectId = seatNode?.id ?? seatEvents.at(-1)?.event_id ?? `seat:${seatId}`;
@@ -1550,6 +1536,43 @@ export function buildPanoramaConnectors(params: {
     }
   }
 
+  // 4. Fallback: include observed exact cross-seat handoffs resolved via bot_requests/payload parties.
+  const observedHandoffs = buildRecentHandoffs({
+    view,
+    links,
+    connectors: [...connectors.values()],
+    atIso,
+    inReplayGap,
+  });
+  for (const item of observedHandoffs) {
+    if (!item.fromSeat || !item.toSeat || item.fromSeat === item.toSeat) continue;
+    const pairKey = `${item.fromSeat}->${item.toSeat}`;
+    if (connectors.has(pairKey)) continue;
+    const ev = eventById.get(item.selectId);
+    if (!ev || ev.confidence !== 'exact') continue;
+    const evKind = classifyTimelineKind(ev);
+    if (evKind !== 'handoff' && evKind !== 'qa_feedback') continue;
+    const fromMeta = SEAT_META[item.fromSeat];
+    const toMeta = SEAT_META[item.toSeat];
+    upsertConnector(
+      {
+        id: `handoff:${item.id}`,
+        fromSeat: item.fromSeat,
+        toSeat: item.toSeat,
+        kind: 'message',
+        confidence: 'exact',
+        selectId: item.selectId,
+        title: `${fromMeta.roleName} → ${toMeta.roleName}`,
+        summary:
+          item.summary ??
+          cleanHumanText(item.title, 80) ??
+          `${fromMeta.roleName} 向 ${toMeta.roleName} 发起已观测交接。`,
+        timeLabel: item.timeLabel,
+      },
+      { hasEvent: true, sortIso: ev.observed_at },
+    );
+  }
+
   return [...connectors.values()];
 }
 
@@ -1624,7 +1647,14 @@ export function buildMilestones(params: {
   const { orderedEvents, links, startMs, endMs, atIso } = params;
   const span = Math.max(endMs - startMs, 1);
   const resolveCache = new Map<string, SeatId | null>();
-  const items: MilestoneItem[] = [];
+  interface MilestoneCandidate {
+    item: MilestoneItem;
+    localMinute: string;
+    cleanTaskTitle: string | null;
+  }
+  const candidates: MilestoneCandidate[] = [];
+  const titledCompletedMinutes = new Set<string>();
+  const titledCompletedMinuteSeats = new Set<string>();
 
   for (const ev of orderedEvents) {
     const kind = classifyTimelineKind(ev);
@@ -1648,21 +1678,64 @@ export function buildMilestones(params: {
       }
     }
 
-    const subLabel = cleanHumanText(ev.task_title, 40) ?? roleName;
+    const cleanTaskTitle = cleanHumanText(ev.task_title, 80);
+    const cleanProjectName = cleanHumanText(ev.project_name, 40);
+    const subLabel = cleanTaskTitle ?? roleName ?? cleanProjectName;
+    if (kind === 'completed' && !subLabel) continue;
+
+    const sourceOrObserved = ev.source_time ?? ev.observed_at;
+    const timeLabel = formatClockTime(sourceOrObserved);
+    const localMinute = formatLocalDateTime(sourceOrObserved).slice(0, 16) || timeLabel;
     const pct = Math.min(100, Math.max(0, ((timeMs - startMs) / span) * 100));
 
-    items.push({
-      id: ev.event_id,
-      event: ev,
-      kind,
-      label,
-      subLabel,
-      seatId,
-      roleName,
-      timeMs,
-      timeLabel: formatClockTime(ev.source_time ?? ev.observed_at),
-      positionPct: pct,
+    if (kind === 'completed' && cleanTaskTitle !== null) {
+      titledCompletedMinutes.add(localMinute);
+      if (seatId) titledCompletedMinuteSeats.add(`${localMinute}|${seatId}`);
+    }
+
+    candidates.push({
+      item: {
+        id: ev.event_id,
+        event: ev,
+        kind,
+        label,
+        subLabel,
+        seatId,
+        roleName,
+        timeMs,
+        timeLabel,
+        positionPct: pct,
+      },
+      localMinute,
+      cleanTaskTitle,
     });
+  }
+
+  const items: MilestoneItem[] = [];
+  const indexByDedupKey = new Map<string, number>();
+
+  for (const candidate of candidates) {
+    const { item, localMinute, cleanTaskTitle } = candidate;
+    if (item.kind === 'completed' && cleanTaskTitle === null) {
+      if (item.seatId && titledCompletedMinuteSeats.has(`${localMinute}|${item.seatId}`)) {
+        continue;
+      }
+      if (!item.seatId && titledCompletedMinutes.has(localMinute)) {
+        continue;
+      }
+    }
+
+    const dedupTitle = (cleanTaskTitle ?? `${item.label}|${item.subLabel ?? ''}`)
+      .trim()
+      .toLowerCase();
+    const dedupKey = `${localMinute}|${item.kind}|${dedupTitle}`;
+    const existingIdx = indexByDedupKey.get(dedupKey);
+    if (existingIdx !== undefined) {
+      items[existingIdx] = item;
+    } else {
+      indexByDedupKey.set(dedupKey, items.length);
+      items.push(item);
+    }
   }
 
   return items;

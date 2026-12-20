@@ -530,6 +530,15 @@ dd {
   flex-direction: column;
 }
 
+.canvas-surface {
+  overflow: visible;
+  position: relative;
+}
+
+.canvas-surface.has-open-popover {
+  z-index: 25;
+}
+
 .canvas-head {
   min-height: 46px;
   padding: 8px 16px;
@@ -538,6 +547,7 @@ dd {
   justify-content: space-between;
   gap: 12px;
   border-bottom: 1px solid #252a35;
+  border-radius: var(--radius) var(--radius) 0 0;
 }
 
 .canvas-title {
@@ -598,6 +608,7 @@ dd {
   min-height: 0;
   padding: 12px 16px 10px;
   background: radial-gradient(ellipse at 50% 8%, #191b29 0%, #12151c 72%);
+  border-radius: 0 0 var(--radius) var(--radius);
 }
 
 .canvas-view-fill {
@@ -622,6 +633,11 @@ dd {
 .stage {
   min-width: 0;
   width: 100%;
+}
+
+.stage.has-open-popover {
+  position: relative;
+  z-index: 30;
 }
 
 .stage-label {
@@ -662,7 +678,7 @@ dd {
   width: 100%;
   max-width: 100%;
   min-height: 110px;
-  overflow: hidden;
+  overflow: visible;
   border: 1px solid #333845;
   background: linear-gradient(145deg, #1f232e 0%, #191c25 100%);
   border-radius: 10px;
@@ -676,6 +692,12 @@ dd {
 .role-card.is-highlighted {
   border-color: #747d9b;
   transform: translateY(-1px);
+}
+
+.role-card.is-popover-open {
+  z-index: 35;
+  border-color: #8a6e4c;
+  transform: none;
 }
 
 .role-card.is-dimmed {
@@ -851,23 +873,46 @@ dd {
 }
 
 .parallel-drawer {
-  margin: 0 12px 12px;
+  pointer-events: auto;
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  width: max(100%, 272px);
+  max-width: min(336px, calc(100vw - 48px));
+  z-index: 40;
+  margin: 0;
   padding: 10px;
-  border-radius: 8px;
-  background: #141720;
-  border: 1px solid #2e3444;
+  border-radius: 10px;
+  background: rgba(20, 23, 32, 0.98);
+  backdrop-filter: blur(10px);
+  border: 1px solid #454d66;
+  box-shadow: 0 16px 38px rgba(0, 0, 0, 0.62), 0 2px 8px rgba(0, 0, 0, 0.35);
+}
+
+.parallel-drawer.align-end {
+  left: auto;
+  right: 0;
 }
 
 .parallel-items {
   list-style: none;
-  padding: 0;
+  padding: 0 2px 0 0;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
+  max-height: 176px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.parallel-items > li {
+  min-width: 0;
 }
 
 .parallel-item-btn {
   width: 100%;
   min-width: 0;
+  max-width: 100%;
   overflow: hidden;
   border: 1px solid #282d3b;
   background: #1a1e29;
@@ -884,6 +929,7 @@ dd {
 .parallel-item-btn span,
 .parallel-item-btn small {
   min-width: 0;
+  max-width: 100%;
   display: block;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1562,11 +1608,12 @@ dd {
   margin-top: 4px;
   overflow-x: auto;
   padding-bottom: 2px;
+  padding-right: 4px;
 }
 
 .milestone {
-  min-width: 92px;
-  max-width: 180px;
+  min-width: 104px;
+  max-width: 176px;
   border: 0;
   background: none;
   color: #a2acbd;
@@ -1574,11 +1621,23 @@ dd {
   text-align: left;
   font-size: 11px;
   line-height: 1.25;
-  flex: 1 0 auto;
+  overflow: hidden;
+  flex: 1 0 128px;
+}
+
+.milestone span {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .milestone b {
   display: block;
+  min-width: 0;
+  max-width: 100%;
   color: #d9dde7;
   font-size: 12px;
   font-weight: 560;
@@ -1589,6 +1648,8 @@ dd {
 
 .milestone small {
   display: block;
+  min-width: 0;
+  max-width: 100%;
   font-size: 10.5px;
   color: var(--muted);
   overflow: hidden;

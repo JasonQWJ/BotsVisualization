@@ -157,6 +157,8 @@ export function App() {
     panorama: null,
     projects: null,
   });
+  const milestoneListRef = useRef<HTMLDivElement | null>(null);
+  const didInitialMilestoneScrollRef = useRef(false);
 
   // Notify Orca custom editor host immediately on mount (zero 5s document warning).
   useEffect(() => {
@@ -841,13 +843,57 @@ export function App() {
   const latestHandoff = recentHandoffs[0] ?? null;
   const unlinkedCount = displayView?.unlinked?.length ?? 0;
 
+  const scrollMilestonesToLatest = useCallback(() => {
+    const el = milestoneListRef.current;
+    if (el) el.scrollLeft = el.scrollWidth;
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!didInitialMilestoneScrollRef.current && milestones.length > 0) {
+      didInitialMilestoneScrollRef.current = true;
+      scrollMilestonesToLatest();
+      const raf = requestAnimationFrame(scrollMilestonesToLatest);
+      return () => cancelAnimationFrame(raf);
+    }
+  }, [milestones.length, scrollMilestonesToLatest]);
+
+  useEffect(() => {
+    if (expandedParallelSeats.length === 0) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (
+        !(e.target instanceof Element) ||
+        (!e.target.closest('[data-testid^="parallel-list-"]') &&
+          !e.target.closest('[data-testid^="parallel-badge-"]'))
+      ) {
+        setExpandedParallelSeats([]);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !dialogRef.current?.open) {
+        e.preventDefault();
+        const activeSeat = expandedParallelSeats[0];
+        setExpandedParallelSeats([]);
+        if (activeSeat) {
+          document
+            .querySelector<HTMLButtonElement>(`[data-testid="parallel-badge-${activeSeat}"]`)
+            ?.focus();
+        }
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [expandedParallelSeats]);
+
   const toggleParallelExpand = (seatId: SeatId) => {
-    setExpandedParallelSeats(prev =>
-      prev.includes(seatId) ? prev.filter(id => id !== seatId) : [...prev, seatId],
-    );
+    setExpandedParallelSeats(prev => (prev.includes(seatId) ? [] : [seatId]));
   };
 
   const jumpToProjectsForSeat = (seatId: SeatId) => {
+    setExpandedParallelSeats([]);
     setProjectFilterSeat(seatId);
     setViewMode('projects');
   };
@@ -880,6 +926,7 @@ export function App() {
     if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
       e.preventDefault();
       const next: CanvasViewMode = tab === 'panorama' ? 'projects' : 'panorama';
+      if (next === 'projects') setExpandedParallelSeats([]);
       setViewMode(next);
       viewTabRefs.current[next]?.focus();
     }
@@ -1150,7 +1197,10 @@ export function App() {
         </section>
 
         <div className="content-grid">
-          <section className="surface" aria-labelledby="canvas-title">
+          <section
+            className={`surface canvas-surface${expandedParallelSeats.length > 0 ? ' has-open-popover' : ''}`}
+            aria-labelledby="canvas-title"
+          >
             <div className="canvas-head">
               <div className="canvas-title" id="canvas-title">
                 <span>{viewMode === 'panorama' ? '协作全景' : '按项目推进'}</span>
@@ -1184,7 +1234,10 @@ export function App() {
                   data-testid="view-tab-projects"
                   aria-selected={viewMode === 'projects'}
                   tabIndex={viewMode === 'projects' ? 0 : -1}
-                  onClick={() => setViewMode('projects')}
+                  onClick={() => {
+                    setExpandedParallelSeats([]);
+                    setViewMode('projects');
+                  }}
                   onKeyDown={e => handleViewTabKeyDown(e, 'projects')}
                 >
                   按项目推进
@@ -1199,7 +1252,7 @@ export function App() {
                     {SEAT_STAGE_GROUPS.map(group => (
                       <div
                         key={group.stage}
-                        className="stage"
+                        className={`stage${group.seats.some(id => expandedParallelSeats.includes(id)) ? ' has-open-popover' : ''}`}
                         data-testid={`panorama-stage-${group.stage}`}
                       >
                         <div className="stage-label">
@@ -1222,7 +1275,7 @@ export function App() {
                                 }}
                                 data-testid={`role-card-${r.id}`}
                                 data-node={r.id}
-                                className={`role-card${isHighlighted ? ' is-highlighted' : ''}${isDimmed ? ' is-dimmed' : ''}`}
+                                className={`role-card${isHighlighted ? ' is-highlighted' : ''}${isDimmed ? ' is-dimmed' : ''}${isExpanded ? ' is-popover-open' : ''}`}
                                 onMouseEnter={() => setHoveredSeat(r.id)}
                                 onMouseLeave={() => setHoveredSeat(prev => (prev === r.id ? null : prev))}
                                 onFocus={() => setHoveredSeat(r.id)}
@@ -1281,18 +1334,23 @@ export function App() {
                                       </button>
                                     )}
                                     {r.tagLabel && (
-                                      <span
-                                        className={`tag ${r.tagTone === 'review' ? 'purple' : r.tagTone === 'neutral' ? 'neutral' : ''}`}
+                                      <button
+                                        type="button"
+                                        className="tag-button"
+                                        onClick={() => {
+                                          const target = attentionItems.find(a => a.seatId === r.id);
+                                          setSelected(target ? target.selectId : r.selectId);
+                                        }}
                                       >
                                         {r.tagLabel}
-                                      </span>
+                                      </button>
                                     )}
                                   </span>
                                 </div>
 
                                 {isExpanded && r.parallelCount > 1 && (
                                   <div
-                                    className="parallel-drawer"
+                                    className={`parallel-drawer${group.stage === 3 ? ' align-end' : ''}`}
                                     data-testid={`parallel-list-${r.id}`}
                                   >
                                     {r.parallelItems.length > 0 ? (
@@ -1302,7 +1360,11 @@ export function App() {
                                             <button
                                               type="button"
                                               className="parallel-item-btn"
-                                              onClick={() => setSelected(item.selectId)}
+                                              title={`${item.taskTitle} — ${item.projectName} · ${item.stateLabel}`}
+                                              onClick={() => {
+                                                setExpandedParallelSeats([]);
+                                                setSelected(item.selectId);
+                                              }}
                                             >
                                               <span>{item.taskTitle}</span>
                                               <small>
@@ -1664,6 +1726,8 @@ export function App() {
                 onClick={() => {
                   setPlaying(false);
                   setReplayAt(null);
+                  scrollMilestonesToLatest();
+                  requestAnimationFrame(scrollMilestonesToLatest);
                 }}
               >
                 LIVE
@@ -1742,7 +1806,7 @@ export function App() {
             </div>
           </div>
 
-          <div className="milestones" data-testid="milestone-list">
+          <div className="milestones" ref={milestoneListRef} data-testid="milestone-list">
             {milestones.length > 0 ? (
               milestones.map(m => (
                 <button
@@ -1751,6 +1815,7 @@ export function App() {
                   data-testid={`milestone-${m.id}`}
                   data-milestone-kind={m.kind}
                   className={`milestone${selected === m.event.event_id ? ' is-selected' : ''}`}
+                  title={`${m.timeLabel} · ${m.label}${m.subLabel ? ` — ${m.subLabel}` : ''}`}
                   onClick={() => {
                     setPlaying(false);
                     setReplayAt(m.timeMs >= end ? null : m.timeMs);
