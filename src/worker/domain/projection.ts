@@ -149,7 +149,7 @@ function sanitizeEventRow(
     projectName?: string | null;
     taskTitle?: string | null;
     stripProjectId?: boolean;
-    inferredProjectId?: string | null;
+    resolvedProjectId?: string | null;
   },
 ): EventRow {
   const rawEntity = sanitizePlainRecord<Entities>(e.entity_json);
@@ -163,13 +163,13 @@ function sanitizeEventRow(
     entityJson = copied;
   } else if (
     !overrides?.stripProjectId &&
-    !rawEntity.project_id &&
-    typeof overrides?.inferredProjectId === 'string' &&
-    overrides.inferredProjectId.length > 0
+    typeof overrides?.resolvedProjectId === 'string' &&
+    overrides.resolvedProjectId.length > 0 &&
+    overrides.resolvedProjectId !== rawEntity.project_id
   ) {
     entityJson = {
       ...rawEntity,
-      project_id: overrides.inferredProjectId,
+      project_id: overrides.resolvedProjectId,
     };
   }
   const payloadRedacted = sanitizePlainRecord<Record<string, JsonValue>>(e.payload_redacted);
@@ -556,16 +556,44 @@ export function project(
   // Build deterministic non-bot project catalog for canonicalizing item-link & title project refs.
   const knownNamesById = new Map<string, string>();
   const canonicalByNameLower = new Map<string, { projectId: string; projectName: string }>();
-  const registerCatalogEntry = (pid: string, rawName: unknown) => {
+  const metadataProjectIds = new Set<string>();
+  const ambiguousMetaNames = new Set<string>();
+  const registerCatalogEntry = (pid: string, rawName: unknown, fromMetadata = false) => {
     if (!pid || botHomeProjectIds.has(pid) || pid.includes('/') || pid.includes('\\')) return;
     const clean = sanitizeProjectName(rawName);
     if (!clean || botHomeDirNames.has(clean.toLowerCase())) return;
+    if (fromMetadata) metadataProjectIds.add(pid);
     if (!knownNamesById.has(pid)) knownNamesById.set(pid, clean);
     const key = clean.toLowerCase();
-    if (!canonicalByNameLower.has(key)) {
+    const existing = canonicalByNameLower.get(key);
+    if (!existing) {
+      canonicalByNameLower.set(key, { projectId: pid, projectName: clean });
+    } else if (
+      fromMetadata &&
+      !pid.startsWith('ws-') &&
+      !existing.projectId.startsWith('ws-') &&
+      existing.projectId !== pid
+    ) {
+      ambiguousMetaNames.add(key);
+    } else if (
+      !fromMetadata &&
+      !metadataProjectIds.has(existing.projectId) &&
+      existing.projectId.toLowerCase() === key &&
+      pid.toLowerCase() !== key
+    ) {
       canonicalByNameLower.set(key, { projectId: pid, projectName: clean });
     }
   };
+  if (metadata?.projectNamesById) {
+    const metaIds = Object.keys(metadata.projectNamesById).sort((a, b) => {
+      const aWs = a.startsWith('ws-') ? 1 : 0;
+      const bWs = b.startsWith('ws-') ? 1 : 0;
+      return aWs - bWs || (a < b ? -1 : a > b ? 1 : 0);
+    });
+    for (const pid of metaIds) {
+      registerCatalogEntry(pid, metadata.projectNamesById[pid], true);
+    }
+  }
   for (const e of filtered) {
     const ent = e.entity_json ?? {};
     const payload = e.payload_redacted ?? {};
@@ -578,11 +606,6 @@ export function project(
       recordGet(metadata?.projectNamesById, ent.project_id);
     if (rawName) registerCatalogEntry(ent.project_id, rawName);
   }
-  if (metadata?.projectNamesById) {
-    for (const pid of Object.keys(metadata.projectNamesById).sort()) {
-      registerCatalogEntry(pid, metadata.projectNamesById[pid]);
-    }
-  }
   const titleMatchers: { re: RegExp; entry: { projectId: string; projectName: string } }[] = [];
   const sortedCatalogEntries = [...canonicalByNameLower.values()].sort(
     (a, b) =>
@@ -591,6 +614,7 @@ export function project(
   );
   for (const entry of sortedCatalogEntries) {
     if (botHomeDirNames.has(entry.projectName.toLowerCase())) continue;
+    if (ambiguousMetaNames.has(entry.projectName.toLowerCase())) continue;
     const isAscii = /^[\x00-\x7F]+$/.test(entry.projectName);
     const escaped = escapeRegExp(entry.projectName);
     if (isAscii) {
@@ -689,7 +713,10 @@ export function project(
         const refName =
           sanitizeProjectName(ref.projectName) ?? knownNamesById.get(ref.projectId) ?? null;
         if (!refName || !botHomeDirNames.has(refName.toLowerCase())) {
-          const canonical = refName ? canonicalByNameLower.get(refName.toLowerCase()) : undefined;
+          const lowerLookup = (refName ?? ref.projectId).toLowerCase();
+          const canonical = !ambiguousMetaNames.has(lowerLookup)
+            ? canonicalByNameLower.get(lowerLookup)
+            : undefined;
           return {
             projectId: canonical?.projectId ?? ref.projectId,
             projectName: canonical?.projectName ?? refName,
@@ -707,6 +734,51 @@ export function project(
           };
         }
       }
+    }
+    return null;
+  };
+
+  const foldCanonicalProject = (
+    event: EventRow,
+    ent: Entities,
+    payload: Record<string, JsonValue>,
+  ): { projectId: string; projectName: string } | null => {
+    const pid = typeof ent.project_id === 'string' ? ent.project_id : '';
+    if (!pid || botHomeProjectIds.has(pid)) return null;
+    if (payload.workspace_kind === 'bot_home') return null;
+    if (typeof payload.workspace_id === 'string' && botHomeWorkspaceIds.has(payload.workspace_id)) {
+      return null;
+    }
+    if (
+      typeof payload.workspace_list_id === 'string' &&
+      botHomeWorkspaceIds.has(payload.workspace_list_id)
+    ) {
+      return null;
+    }
+    if (
+      metadata?.projectNamesById &&
+      Object.prototype.hasOwnProperty.call(metadata.projectNamesById, pid)
+    ) {
+      return null;
+    }
+    const lookupCandidate = (rawKey: string | null) => {
+      if (!rawKey) return null;
+      const lower = rawKey.toLowerCase();
+      if (ambiguousMetaNames.has(lower)) return null;
+      const hit = canonicalByNameLower.get(lower);
+      if (!hit || hit.projectId === pid) return null;
+      return hit;
+    };
+    const byId = lookupCandidate(pid);
+    if (byId) return byId;
+    const eventProjectName = lookupProjectName(event, ent, payload);
+    const byName = lookupCandidate(eventProjectName);
+    if (
+      byName &&
+      (metadataProjectIds.has(byName.projectId) ||
+        pid.toLowerCase() === byName.projectName.toLowerCase())
+    ) {
+      return byName;
     }
     return null;
   };
@@ -792,6 +864,10 @@ export function project(
     const rawPayload = rawEvent.payload_redacted ?? {};
     const stripProjectId = Boolean(rawEnt.project_id && botHomeProjectIds.has(rawEnt.project_id));
     const resolvedTitleInfo = lookupTaskTitle(rawEvent, rawEnt, rawPayload);
+    const foldedProject =
+      !stripProjectId && rawEnt.project_id
+        ? foldCanonicalProject(rawEvent, rawEnt, rawPayload)
+        : null;
     const inferredProject =
       !stripProjectId && !rawEnt.project_id
         ? resolveInferredProject(
@@ -801,14 +877,17 @@ export function project(
             resolvedTitleInfo.fromLive ? null : resolvedTitleInfo.title,
           )
         : null;
+    const resolvedProjectId = foldedProject?.projectId ?? inferredProject?.projectId ?? null;
     const resolvedProjectName = stripProjectId
       ? null
-      : (inferredProject?.projectName ?? lookupProjectName(rawEvent, rawEnt, rawPayload));
+      : (foldedProject?.projectName ??
+        inferredProject?.projectName ??
+        lookupProjectName(rawEvent, rawEnt, rawPayload));
     const e = sanitizeEventRow(rawEvent, {
       projectName: resolvedProjectName,
       taskTitle: resolvedTitleInfo.title,
       stripProjectId,
-      inferredProjectId: inferredProject?.projectId ?? null,
+      resolvedProjectId,
     });
     projectedEvents.push(e);
 
