@@ -695,7 +695,11 @@ export function buildDisplaySnapshot(
     }
   }
 
-  const { activity_buckets: projBuckets, ...baseProjected } = projected;
+  const {
+    activity_buckets: _projBuckets,
+    open_gaps: _projOpenGaps,
+    ...baseProjected
+  } = projected;
   const outSnapshot: Snapshot = {
     ...baseProjected,
     generated_at: isReplay ? atIso : projected.generated_at,
@@ -705,16 +709,17 @@ export function buildDisplaySnapshot(
     edges: mergedEdges,
     events: enrichedEvents,
     links: snapshot.links ?? projected.links,
-    open_gaps: snapshot.open_gaps,
   };
+  if (snapshot.open_gaps !== undefined) {
+    outSnapshot.open_gaps = snapshot.open_gaps;
+  }
 
-  if (!isReplay) {
-    const rawBuckets =
-      snapshot.activity_buckets !== undefined ? snapshot.activity_buckets : projBuckets;
-    if (Array.isArray(rawBuckets)) {
-      outSnapshot.activity_buckets = rawBuckets
-        .filter(n => typeof n === 'number' && Number.isFinite(n) && n >= 0)
-        .map(n => Math.floor(n));
+  if (!isReplay && Array.isArray(snapshot.activity_buckets)) {
+    const buckets = snapshot.activity_buckets
+      .filter(n => typeof n === 'number' && Number.isFinite(n) && n >= 0)
+      .map(n => Math.floor(n));
+    if (buckets.length > 0) {
+      outSnapshot.activity_buckets = buckets;
     }
   }
 
