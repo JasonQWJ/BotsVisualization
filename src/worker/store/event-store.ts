@@ -646,5 +646,61 @@ ON CONFLICT(link_id) DO UPDATE SET
           .all(sinceIso, safeLimit) as Record<string, unknown>[]);
     return rows.reverse().map(r => this.parseRow(r));
   }
+  activityBuckets(
+    atIso: string,
+    options?: { bucketCount?: number; bucketMs?: number; projectId?: string },
+  ): number[] {
+    const rawCount = options?.bucketCount;
+    const count =
+      typeof rawCount === 'number' && Number.isFinite(rawCount) && rawCount >= 1 && rawCount <= 64
+        ? Math.floor(rawCount)
+        : 16;
+    const rawStep = options?.bucketMs;
+    const stepMs =
+      typeof rawStep === 'number' && Number.isFinite(rawStep) && rawStep >= 1000
+        ? Math.floor(rawStep)
+        : 2 * 60 * 1000;
+    const buckets = Array<number>(count).fill(0);
+    const atMs = Date.parse(atIso);
+    if (!Number.isFinite(atMs)) return buckets;
+    const projectId = options?.projectId;
+    if (projectId !== undefined && !SAFE_PROJECT_RE.test(projectId)) {
+      throw new Error('无效项目筛选标识');
+    }
+    const windowStartMs = atMs - count * stepMs;
+    const windowStartIso = new Date(windowStartMs).toISOString();
+    const atUtcIso = new Date(atMs).toISOString();
+    const rows =
+      projectId !== undefined
+        ? (this.db
+            .prepare(
+              "SELECT source_time, observed_at FROM events WHERE type NOT IN ('gap', 'baseline') AND json_extract(entity_json, '$.project_id') = ? AND observed_at <= ? AND ((source_time IS NOT NULL AND source_time >= ? AND source_time <= ?) OR (source_time IS NULL AND observed_at >= ?))",
+            )
+            .all(projectId, atUtcIso, windowStartIso, atUtcIso, windowStartIso) as {
+            source_time: string | null;
+            observed_at: string;
+          }[])
+        : (this.db
+            .prepare(
+              "SELECT source_time, observed_at FROM events WHERE type NOT IN ('gap', 'baseline') AND observed_at <= ? AND ((source_time IS NOT NULL AND source_time >= ? AND source_time <= ?) OR (source_time IS NULL AND observed_at >= ?))",
+            )
+            .all(atUtcIso, windowStartIso, atUtcIso, windowStartIso) as {
+            source_time: string | null;
+            observed_at: string;
+          }[]);
+    for (const r of rows) {
+      const obsMs = Date.parse(r.observed_at);
+      if (!Number.isFinite(obsMs) || obsMs > atMs) continue;
+      const srcMs = typeof r.source_time === 'string' ? Date.parse(r.source_time) : Number.NaN;
+      const tsMs = Number.isFinite(srcMs) && srcMs <= atMs ? srcMs : obsMs;
+      if (tsMs < windowStartMs || tsMs > atMs) continue;
+      const idx =
+        tsMs === atMs
+          ? count - 1
+          : Math.min(count - 1, Math.floor((tsMs - windowStartMs) / stepMs));
+      buckets[idx] += 1;
+    }
+    return buckets;
+  }
   close(){this.db.close();}
 }

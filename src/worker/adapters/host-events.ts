@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
-import type { EventRow, JsonValue, SourceHealth } from '../../protocol';
+import type { EventRow, JsonValue, SeatId, SourceHealth } from '../../protocol';
+import { sanitizeDisplayText } from '../domain/display';
+import type { LiveAgentRecord, LiveAgentState } from '../domain/projection';
 import type { Activity } from '../scheduler';
 import type { EventStore } from '../store/event-store';
 
@@ -50,6 +52,17 @@ export interface RecordHostEventResult {
   inserted: boolean;
   event: EventRow | null;
   activity: Activity;
+}
+
+export interface ExtractLiveAgentOptions {
+  observedAt?: string;
+  nowMs?: number;
+  workspaceSeatMap?: ReadonlyMap<string, SeatId>;
+}
+
+export interface ExtractedLiveAgent {
+  record: LiveAgentRecord;
+  rawWorkspaceIds: string[];
 }
 
 function safeText(x: unknown): string | null {
@@ -174,6 +187,103 @@ export function normalizeHostEvent(
   };
 
   return { event, state, sourceKey };
+}
+
+/**
+ * Extracts a strict, redacted LiveAgentRecord from an `agent.status.changed` payload.
+ * Resolves `seat` from `workspaceSeatMap` using raw workspace IDs before discarding
+ * any non-safe workspace ID strings so filesystem paths never leak.
+ */
+export function extractLiveAgentFromHostEvent(
+  payload: Record<string, unknown>,
+  options?: ExtractLiveAgentOptions,
+): ExtractedLiveAgent | null {
+  const rawState = typeof payload.state === 'string' ? payload.state : '';
+  if (!STATE_SET.has(rawState)) return null;
+  const state = rawState as LiveAgentState;
+
+  const observedAt = options?.observedAt ?? new Date(options?.nowMs ?? Date.now()).toISOString();
+  const sessionId = safeText(payload.sessionId);
+  const terminalId = safeText(payload.terminalId);
+  const paneKey = safeText(payload.paneKey);
+
+  const rawWorkspaceIds: string[] = [];
+  for (const candidate of [payload.workspaceListId, payload.workspaceId]) {
+    if (
+      typeof candidate === 'string' &&
+      candidate.length > 0 &&
+      candidate.length <= 1024 &&
+      !CONTROL_CHAR_RE.test(candidate) &&
+      !rawWorkspaceIds.includes(candidate)
+    ) {
+      rawWorkspaceIds.push(candidate);
+    }
+  }
+
+  let seat: SeatId | null = null;
+  if (options?.workspaceSeatMap) {
+    for (const rawWsId of rawWorkspaceIds) {
+      const hit = options.workspaceSeatMap.get(rawWsId);
+      if (hit) {
+        seat = hit;
+        break;
+      }
+    }
+  }
+
+  const safeWorkspaceId = safeText(payload.workspaceListId) ?? safeText(payload.workspaceId);
+
+  let stateStartedAtIso: string | null = null;
+  if (isPlainObject(payload.mainAgent)) {
+    const rawStarted = payload.mainAgent.stateStartedAt;
+    if (
+      typeof rawStarted === 'number' &&
+      Number.isFinite(rawStarted) &&
+      rawStarted >= 0 &&
+      rawStarted <= MAX_SAFE_EPOCH_MS
+    ) {
+      stateStartedAtIso = new Date(rawStarted).toISOString();
+    }
+  }
+  if (stateStartedAtIso === null) {
+    const receivedAt = payload.receivedAt;
+    if (
+      typeof receivedAt === 'number' &&
+      Number.isFinite(receivedAt) &&
+      receivedAt >= 0 &&
+      receivedAt <= MAX_SAFE_EPOCH_MS
+    ) {
+      stateStartedAtIso = new Date(receivedAt).toISOString();
+    } else {
+      stateStartedAtIso = observedAt;
+    }
+  }
+
+  const taskTitle = sanitizeDisplayText(payload.title);
+  const stableWorkspace = safeText(payload.workspaceId) ?? '';
+  const key = sessionId
+    ? `session:${sessionId}`
+    : terminalId
+      ? `terminal:${terminalId}`
+      : paneKey
+        ? `pane:${paneKey}`
+        : `host:${sha256Json(['workspace', stableWorkspace || 'unknown'])}`;
+
+  const record: LiveAgentRecord = {
+    key,
+    state,
+    state_started_at: stateStartedAtIso,
+    observed_at: observedAt,
+    origin: 'host_event',
+  };
+  if (sessionId) record.session_id = sessionId;
+  if (terminalId) record.terminal_id = terminalId;
+  if (paneKey) record.pane_key = paneKey;
+  if (safeWorkspaceId) record.workspace_id = safeWorkspaceId;
+  if (seat) record.seat = seat;
+  if (taskTitle) record.task_title = taskTitle;
+
+  return { record, rawWorkspaceIds };
 }
 
 /**

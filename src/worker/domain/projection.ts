@@ -30,6 +30,26 @@ import {
 import { createSeatResolver } from './links';
 import { toStrictJsonValue } from './json-value';
 
+export const ACTIVITY_BUCKET_COUNT = 16;
+export const ACTIVITY_BUCKET_MS = 2 * 60 * 1000;
+
+export type LiveAgentState = 'working' | 'blocked' | 'waiting' | 'done';
+export type LiveTruthOrigin = 'live_agents' | 'host_event';
+
+export interface LiveAgentRecord {
+  key: string;
+  state: LiveAgentState;
+  state_started_at: string | null;
+  observed_at: string;
+  origin: LiveTruthOrigin;
+  session_id?: string;
+  terminal_id?: string;
+  pane_key?: string;
+  workspace_id?: string;
+  seat?: SeatId;
+  task_title?: string;
+}
+
 export interface ProjectionMetadata {
   capturedAt?: string;
   projectNamesById?: Readonly<Record<string, string>>;
@@ -39,6 +59,10 @@ export interface ProjectionMetadata {
   liveTaskTitlesByTerminalId?: Readonly<Record<string, string>>;
   ignoredProjectIds?: readonly string[];
   ignoredWorkspaceIds?: readonly string[];
+  liveAgents?: readonly LiveAgentRecord[];
+  liveTruthAvailable?: boolean;
+  liveTruthSource?: LiveTruthOrigin;
+  workspaceSeatsByWorkspaceId?: Readonly<Record<string, SeatId>>;
 }
 
 export interface ProjectOptions {
@@ -47,10 +71,195 @@ export interface ProjectOptions {
   timezone?: string;
   isReplay?: boolean;
   now?: string;
+  activityBuckets?: readonly number[];
 }
 
 const roles = ['主秘书', '协调者', 'Worker A', 'Worker B', '只读盲审 QA', '侦察与限额替补'];
 const roleBySeat = new Map<SeatId, string>(SEATS.map((id, i) => [id, roles[i]]));
+const SEAT_ID_SET = new Set<string>(SEATS);
+const LIVE_STATE_RANK: Readonly<Record<LiveAgentState, number>> = {
+  working: 4,
+  waiting: 3,
+  blocked: 2,
+  done: 1,
+};
+
+function parseIsoMs(value: unknown): number | null {
+  if (typeof value !== 'string' || value.length === 0) return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function validIsoString(value: unknown): string | null {
+  const ms = parseIsoMs(value);
+  return ms !== null ? new Date(ms).toISOString() : null;
+}
+
+function earliestValidIso(values: readonly (string | null | undefined)[]): string | null {
+  let bestMs = Number.POSITIVE_INFINITY;
+  let bestIso: string | null = null;
+  for (const v of values) {
+    const ms = parseIsoMs(v);
+    if (ms !== null && ms < bestMs) {
+      bestMs = ms;
+      bestIso = new Date(ms).toISOString();
+    }
+  }
+  return bestIso;
+}
+
+function latestValidIso(values: readonly (string | null | undefined)[]): string | null {
+  let bestMs = Number.NEGATIVE_INFINITY;
+  let bestIso: string | null = null;
+  for (const v of values) {
+    const ms = parseIsoMs(v);
+    if (ms !== null && ms > bestMs) {
+      bestMs = ms;
+      bestIso = new Date(ms).toISOString();
+    }
+  }
+  return bestIso;
+}
+
+function formatPrefixedSummary(prefix: string, detail: string | null | undefined): string | null {
+  const clean = typeof detail === 'string' ? sanitizeDisplayText(detail) : null;
+  if (!clean) return null;
+  const text = clean.startsWith(prefix) ? clean : `${prefix}${clean}`;
+  return sanitizeDisplayText(text);
+}
+
+/** Browser-safe bucket counter across real events in `[atMs - bucketCount * bucketMs, atMs]`. */
+export function computeActivityBuckets(
+  events: readonly EventRow[],
+  atMs: number,
+  bucketCount = ACTIVITY_BUCKET_COUNT,
+  bucketMs = ACTIVITY_BUCKET_MS,
+): number[] {
+  const count =
+    Number.isFinite(bucketCount) && bucketCount >= 1 && bucketCount <= 64
+      ? Math.floor(bucketCount)
+      : ACTIVITY_BUCKET_COUNT;
+  const stepMs =
+    Number.isFinite(bucketMs) && bucketMs >= 1000 ? Math.floor(bucketMs) : ACTIVITY_BUCKET_MS;
+  const buckets = Array<number>(count).fill(0);
+  if (!Number.isFinite(atMs)) return buckets;
+  const windowStartMs = atMs - count * stepMs;
+  for (const e of events) {
+    if (e.type === 'gap' || e.type === 'baseline') continue;
+    const obsMs = parseIsoMs(e.observed_at);
+    if (obsMs === null || obsMs > atMs) continue;
+    const srcMs = parseIsoMs(e.source_time);
+    const tsMs = srcMs !== null && srcMs <= atMs ? srcMs : obsMs;
+    if (tsMs < windowStartMs || tsMs > atMs) continue;
+    const idx =
+      tsMs === atMs
+        ? count - 1
+        : Math.min(count - 1, Math.floor((tsMs - windowStartMs) / stepMs));
+    buckets[idx] += 1;
+  }
+  return buckets;
+}
+
+/** Normalizes any candidate bucket array into exact finite non-negative integers. */
+export function normalizeActivityBuckets(
+  raw: readonly number[],
+  expectedLen = ACTIVITY_BUCKET_COUNT,
+): number[] {
+  const len =
+    Number.isFinite(expectedLen) && expectedLen >= 1 && expectedLen <= 64
+      ? Math.floor(expectedLen)
+      : ACTIVITY_BUCKET_COUNT;
+  const out = Array<number>(len).fill(0);
+  for (let i = 0; i < len && i < raw.length; i++) {
+    const val = raw[i];
+    if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+      const floored = Math.floor(val);
+      out[i] = Object.is(floored, -0) ? 0 : floored;
+    }
+  }
+  return out;
+}
+
+function isValidLiveAgentState(value: unknown): value is LiveAgentState {
+  return value === 'working' || value === 'blocked' || value === 'waiting' || value === 'done';
+}
+
+function isNewerLiveRecord(candidate: LiveAgentRecord, existing: LiveAgentRecord): boolean {
+  const candObs = parseIsoMs(candidate.observed_at) ?? 0;
+  const existObs = parseIsoMs(existing.observed_at) ?? 0;
+  if (candObs !== existObs) return candObs > existObs;
+  if (candidate.origin !== existing.origin) return candidate.origin === 'host_event';
+  const candStart = parseIsoMs(candidate.state_started_at) ?? 0;
+  const existStart = parseIsoMs(existing.state_started_at) ?? 0;
+  if (candStart !== existStart) return candStart > existStart;
+  return LIVE_STATE_RANK[candidate.state] > LIVE_STATE_RANK[existing.state];
+}
+
+function deduplicateLiveAgents(records: readonly LiveAgentRecord[]): LiveAgentRecord[] {
+  const byKey = new Map<string, LiveAgentRecord>();
+  for (const raw of records) {
+    if (!raw || !isValidLiveAgentState(raw.state)) continue;
+    const dedupKey = raw.session_id
+      ? `session:${raw.session_id}`
+      : raw.terminal_id
+        ? `terminal:${raw.terminal_id}`
+        : raw.key;
+    if (!dedupKey) continue;
+    const candidate: LiveAgentRecord = {
+      key: raw.key || dedupKey,
+      state: raw.state,
+      state_started_at: validIsoString(raw.state_started_at),
+      observed_at: validIsoString(raw.observed_at) ?? '',
+      origin: raw.origin === 'host_event' ? 'host_event' : 'live_agents',
+    };
+    if (typeof raw.session_id === 'string' && raw.session_id.length > 0) {
+      candidate.session_id = raw.session_id;
+    }
+    if (typeof raw.terminal_id === 'string' && raw.terminal_id.length > 0) {
+      candidate.terminal_id = raw.terminal_id;
+    }
+    if (typeof raw.pane_key === 'string' && raw.pane_key.length > 0) {
+      candidate.pane_key = raw.pane_key;
+    }
+    if (typeof raw.workspace_id === 'string' && raw.workspace_id.length > 0) {
+      candidate.workspace_id = raw.workspace_id;
+    }
+    if (typeof raw.seat === 'string' && SEAT_ID_SET.has(raw.seat)) {
+      candidate.seat = raw.seat;
+    }
+    const cleanTitle = typeof raw.task_title === 'string' ? sanitizeDisplayText(raw.task_title) : null;
+    if (cleanTitle) candidate.task_title = cleanTitle;
+
+    const existing = byKey.get(dedupKey);
+    if (!existing) {
+      byKey.set(dedupKey, candidate);
+      continue;
+    }
+    const winner = isNewerLiveRecord(candidate, existing) ? candidate : existing;
+    const loser = winner === candidate ? existing : candidate;
+    const merged: LiveAgentRecord = {
+      key: winner.key,
+      state: winner.state,
+      state_started_at: winner.state_started_at ?? loser.state_started_at,
+      observed_at: winner.observed_at || loser.observed_at,
+      origin: winner.origin,
+    };
+    const sid = winner.session_id ?? loser.session_id;
+    const tid = winner.terminal_id ?? loser.terminal_id;
+    const pk = winner.pane_key ?? loser.pane_key;
+    const wid = winner.workspace_id ?? loser.workspace_id;
+    const seat = winner.seat ?? loser.seat;
+    const title = winner.task_title ?? loser.task_title;
+    if (sid) merged.session_id = sid;
+    if (tid) merged.terminal_id = tid;
+    if (pk) merged.pane_key = pk;
+    if (wid) merged.workspace_id = wid;
+    if (seat) merged.seat = seat;
+    if (title) merged.task_title = title;
+    byKey.set(dedupKey, merged);
+  }
+  return [...byKey.values()];
+}
 
 function status(value: unknown): SeatState {
   if (value === 'waiting' || value === 'waiting_human') return 'waiting_human';
@@ -830,9 +1039,13 @@ export function project(
   type Aggregate = {
     sessions: Map<string, SeatState>;
     needs: Set<string>;
+    botItemNeeds: Map<string, { at: string; title: string | null; summary: string | null }>;
+    nonHostBlocked: Map<string, { at: string; title: string | null; summary: string | null }>;
     externalWaiting: Map<string, { title: string | null; summary: string | null }>;
     states: Map<string, SeatState>;
     lastAt: string;
+    lastStateChangeAt: string | null;
+    lastCompleted: { title: string | null; summary: string | null; at: string } | null;
     source: string;
     latestTaskTitle: string | null;
     latestSummary: string | null;
@@ -919,9 +1132,13 @@ export function project(
         a = {
           sessions: new Map(),
           needs: new Set(),
+          botItemNeeds: new Map(),
+          nonHostBlocked: new Map(),
           externalWaiting: new Map(),
           states: new Map(),
           lastAt: e.observed_at,
+          lastStateChangeAt: null,
+          lastCompleted: null,
           source: e.source_instance,
           latestTaskTitle: null,
           latestSummary: null,
@@ -932,16 +1149,40 @@ export function project(
       }
       const state = status(e.payload_redacted.state);
       const item = ent.item_id ?? ent.session_id ?? e.source_key;
+      const eventIso = validIsoString(e.source_time) ?? validIsoString(e.observed_at) ?? e.observed_at;
       if (ent.session_id && (state !== 'unknown' || !a.sessions.has(ent.session_id))) {
         a.sessions.set(ent.session_id, state);
       }
       if (state !== 'unknown') {
         a.states.set(item, state);
         a.lastAt = e.observed_at;
+        a.lastStateChangeAt = eventIso;
         a.source = e.source_instance;
       }
-      if (e.type === 'needs_you' || state === 'waiting_human') a.needs.add(item);
-      else if (state !== 'unknown') a.needs.delete(item);
+      if (e.type === 'needs_you' || state === 'waiting_human') {
+        a.needs.add(item);
+        if (e.source !== 'orca_host') {
+          a.botItemNeeds.set(item, {
+            at: eventIso,
+            title: e.task_title ?? null,
+            summary: e.summary ?? null,
+          });
+        }
+      } else if (state !== 'unknown') {
+        a.needs.delete(item);
+        if (e.source !== 'orca_host') {
+          a.botItemNeeds.delete(item);
+        }
+      }
+      if (state === 'blocked' && e.source !== 'orca_host') {
+        a.nonHostBlocked.set(item, {
+          at: eventIso,
+          title: e.task_title ?? null,
+          summary: e.summary ?? null,
+        });
+      } else if (state !== 'unknown' && e.source !== 'orca_host') {
+        a.nonHostBlocked.delete(item);
+      }
       const isExternalWaiting =
         e.source === 'bot_items' &&
         e.type !== 'needs_you' &&
@@ -955,8 +1196,22 @@ export function project(
           summary: e.summary ?? null,
         });
         a.needs.delete(item);
+        a.botItemNeeds.delete(item);
+        a.nonHostBlocked.delete(item);
       } else if (state !== 'unknown') {
         a.externalWaiting.delete(item);
+      }
+      if (
+        (e.event_kind === 'completed' ||
+          e.type === 'done' ||
+          (state === 'done' && e.source !== 'orca_host')) &&
+        (e.task_title || e.summary)
+      ) {
+        a.lastCompleted = {
+          title: e.task_title ?? null,
+          summary: e.summary ?? null,
+          at: eventIso,
+        };
       }
       if (resolution.seat === 'qa' && e.type === 'qa_reject') {
         const round = e.payload_redacted.round;
@@ -1085,6 +1340,60 @@ export function project(
     if (node) node.project_ids = [...projSet];
   }
 
+  // Resolve and deduplicate live agent truth ONLY when not replaying history.
+  const hasLiveAgentsArray = Array.isArray(metadata?.liveAgents);
+  const liveTruthAvailable =
+    !isHistoricalReplay && (metadata?.liveTruthAvailable === true || hasLiveAgentsArray);
+  const liveTruthSource: LiveTruthOrigin | null = !liveTruthAvailable
+    ? null
+    : (metadata?.liveTruthSource ??
+      (hasLiveAgentsArray &&
+      metadata!.liveAgents!.length > 0 &&
+      metadata!.liveAgents!.every(r => r.origin === 'host_event')
+        ? 'host_event'
+        : 'live_agents'));
+
+  const liveRecordsBySeat = new Map<SeatId, LiveAgentRecord[]>();
+  if (liveTruthAvailable && hasLiveAgentsArray) {
+    const dedupedLive = deduplicateLiveAgents(metadata!.liveAgents!);
+    for (const rec of dedupedLive) {
+      let resolvedSeat: SeatId | null = null;
+      let conflict = false;
+      if (rec.session_id) {
+        const res = seatResolver.resolve([{ type: 'session', id: rec.session_id }], false);
+        if (res.seat) {
+          resolvedSeat = res.seat;
+        } else if (res.reason === '绑定冲突') {
+          conflict = true;
+        }
+      }
+      if (!resolvedSeat && !conflict) {
+        if (rec.seat && SEAT_ID_SET.has(rec.seat)) {
+          resolvedSeat = rec.seat;
+        } else if (rec.workspace_id && metadata?.workspaceSeatsByWorkspaceId) {
+          if (
+            Object.prototype.hasOwnProperty.call(
+              metadata.workspaceSeatsByWorkspaceId,
+              rec.workspace_id,
+            )
+          ) {
+            const wsSeat = metadata.workspaceSeatsByWorkspaceId[rec.workspace_id];
+            if (typeof wsSeat === 'string' && SEAT_ID_SET.has(wsSeat)) {
+              resolvedSeat = wsSeat;
+            }
+          }
+        }
+      }
+      if (!resolvedSeat) continue;
+      let list = liveRecordsBySeat.get(resolvedSeat);
+      if (!list) {
+        list = [];
+        liveRecordsBySeat.set(resolvedSeat, list);
+      }
+      list.push(rec);
+    }
+  }
+
   for (const seat of seats) {
     const usageToday = usageTodayBySeat.get(seat.id);
     if (usageToday && usageToday.requests > 0) {
@@ -1092,6 +1401,196 @@ export function project(
     }
 
     const a = assigned.get(seat.id);
+    const seatLiveRecords = liveRecordsBySeat.get(seat.id) ?? [];
+    const seatHasLiveTruth =
+      liveTruthAvailable && (liveTruthSource === 'live_agents' || seatLiveRecords.length > 0);
+
+    if (a) {
+      const tokens = [...latestUsage.values()].filter(u => u.seat === seat.id);
+      const totalTokens = tokens.length ? tokens.reduce((sum, u) => sum + u.tokens, 0) : null;
+      seat.usage_tokens =
+        totalTokens !== null && Number.isFinite(totalTokens)
+          ? Object.is(totalTokens, -0)
+            ? 0
+            : totalTokens
+          : null;
+    }
+
+    if (seatHasLiveTruth) {
+      const workingRecs = seatLiveRecords.filter(r => r.state === 'working');
+      const waitingRecs = seatLiveRecords.filter(r => r.state === 'waiting');
+      const blockedRecs = seatLiveRecords.filter(r => r.state === 'blocked');
+      const doneRecs = seatLiveRecords.filter(r => r.state === 'done');
+      const seatOrigin: LiveTruthOrigin = seatLiveRecords.some(r => r.origin === 'host_event')
+        ? 'host_event'
+        : (liveTruthSource ?? 'live_agents');
+
+      seat.live_active_sessions = workingRecs.length;
+      seat.live_status_source = seatOrigin;
+      seat.sessions = workingRecs.length + waitingRecs.length + blockedRecs.length;
+
+      let taskTitle: string | null = a?.latestTaskTitle ?? null;
+      let summary: string | null = a?.latestSummary ?? null;
+      let summaryKind: TimelineKind | null = a?.latestSummaryKind ?? null;
+      const projectName: string | null = a?.latestProjectName ?? null;
+      let stateStartedAt: string | null = null;
+
+      const pickLiveTitle = (recs: readonly LiveAgentRecord[]): string | null => {
+        for (const rec of recs) {
+          if (rec.task_title) return rec.task_title;
+          const bySession = sanitizeDisplayText(
+            recordGet(metadata?.liveTaskTitlesBySessionId, rec.session_id),
+          );
+          if (bySession) return bySession;
+          const byTerminal = sanitizeDisplayText(
+            recordGet(metadata?.liveTaskTitlesByTerminalId, rec.terminal_id),
+          );
+          if (byTerminal) return byTerminal;
+        }
+        return null;
+      };
+
+      const botItemNeedsCount = a?.botItemNeeds.size ?? 0;
+      const nonHostBlockedCount = a?.nonHostBlocked.size ?? 0;
+      const states = a ? [...a.states.values()] : [];
+
+      if (workingRecs.length > 0) {
+        // Bucket 1: live working overrides stale waiting/done/handoff/suspected_stall.
+        seat.state = 'working';
+        seat.needs_you = botItemNeedsCount + waitingRecs.length + blockedRecs.length;
+        stateStartedAt =
+          earliestValidIso(workingRecs.map(r => r.state_started_at)) ??
+          earliestValidIso(workingRecs.map(r => r.observed_at));
+        const liveTitle = pickLiveTitle(workingRecs);
+        if (liveTitle) {
+          taskTitle = liveTitle;
+          if (summaryKind !== 'assignment') {
+            summary = null;
+            summaryKind = null;
+          }
+        } else if (summaryKind === 'completed') {
+          summary = null;
+          summaryKind = null;
+        }
+      } else if (
+        waitingRecs.length > 0 ||
+        botItemNeedsCount > 0 ||
+        blockedRecs.length > 0 ||
+        nonHostBlockedCount > 0
+      ) {
+        // Bucket 2: waiting_human / blocked when not live working.
+        if (waitingRecs.length > 0 || botItemNeedsCount > 0) {
+          seat.state = 'waiting_human';
+          seat.needs_you = botItemNeedsCount + waitingRecs.length;
+          stateStartedAt =
+            earliestValidIso(waitingRecs.map(r => r.state_started_at)) ??
+            earliestValidIso([...(a?.botItemNeeds.values() ?? [])].map(x => x.at)) ??
+            earliestValidIso(waitingRecs.map(r => r.observed_at));
+          if (botItemNeedsCount > 0 && a) {
+            const needEntry = [...a.botItemNeeds.values()].at(-1);
+            if (needEntry && (summary === null || summaryKind === 'completed')) {
+              if (needEntry.title) taskTitle = needEntry.title;
+              if (needEntry.summary) {
+                summary = needEntry.summary;
+                summaryKind = 'decision';
+              }
+            }
+          } else {
+            const liveTitle = pickLiveTitle(waitingRecs);
+            if (liveTitle) {
+              taskTitle = liveTitle;
+              if (summaryKind === 'completed') {
+                summary = null;
+                summaryKind = null;
+              }
+            }
+          }
+        } else {
+          seat.state = 'blocked';
+          seat.needs_you = blockedRecs.length;
+          stateStartedAt =
+            earliestValidIso(blockedRecs.map(r => r.state_started_at)) ??
+            earliestValidIso([...(a?.nonHostBlocked.values() ?? [])].map(x => x.at)) ??
+            earliestValidIso(blockedRecs.map(r => r.observed_at));
+          if (nonHostBlockedCount > 0 && a) {
+            const blockEntry = [...a.nonHostBlocked.values()].at(-1);
+            if (blockEntry && (summary === null || summaryKind === 'completed')) {
+              if (blockEntry.title) taskTitle = blockEntry.title;
+              if (blockEntry.summary) {
+                summary = blockEntry.summary;
+                summaryKind = 'blocked';
+              }
+            }
+          } else {
+            const liveTitle = pickLiveTitle(blockedRecs);
+            if (liveTitle) {
+              taskTitle = liveTitle;
+              if (summaryKind === 'completed') {
+                summary = null;
+                summaryKind = null;
+              }
+            }
+          }
+        }
+      } else {
+        // Bucket 3: idle; external waits and recent completions stay strictly secondary.
+        seat.state = 'idle';
+        seat.needs_you = 0;
+        seat.sessions = 0;
+        stateStartedAt =
+          latestValidIso(doneRecs.map(r => r.state_started_at)) ??
+          validIsoString(a?.lastStateChangeAt ?? null);
+        if (a && a.externalWaiting.size > 0) {
+          const waitEntry = [...a.externalWaiting.values()].at(-1);
+          if (waitEntry?.title) taskTitle = waitEntry.title;
+          summary = formatPrefixedSummary('有外部等待项：', waitEntry?.title ?? waitEntry?.summary);
+          summaryKind = 'decision';
+        } else if (
+          a &&
+          (a.lastCompleted !== null || summaryKind === 'completed' || states.includes('done'))
+        ) {
+          const compTitle = a.lastCompleted?.title ?? a.latestTaskTitle;
+          const compDetail = compTitle ?? a.lastCompleted?.summary ?? a.latestSummary;
+          if (compTitle) taskTitle = compTitle;
+          summary = compDetail ? formatPrefixedSummary('刚完成：', compDetail) : a.latestSummary;
+          summaryKind = 'completed';
+        } else if (summaryKind === 'assignment') {
+          summary = null;
+          summaryKind = null;
+        }
+      }
+
+      if (stateStartedAt !== null) {
+        seat.state_started_at = stateStartedAt;
+      }
+      if (projectName !== null) seat.project_name = projectName;
+      if (taskTitle !== null) seat.task_title = taskTitle;
+      if (summary !== null) seat.summary = summary;
+
+      let finalSeatNode = nodes.get(`seat:${seat.id}`);
+      if (!finalSeatNode && seatLiveRecords.length > 0) {
+        finalSeatNode = {
+          id: `seat:${seat.id}`,
+          label: `${seat.id} · ${roleBySeat.get(seat.id) ?? ''}`,
+          kind: 'seat',
+          seat: seat.id,
+          x: 0,
+          y: 0,
+          project_ids: [...(seatProjectIds.get(seat.id) ?? [])],
+        };
+        nodes.set(finalSeatNode.id, finalSeatNode);
+      }
+      if (finalSeatNode) {
+        delete finalSeatNode.project_name;
+        delete finalSeatNode.task_title;
+        delete finalSeatNode.summary;
+        setNodeOptionalText(finalSeatNode, projectName, taskTitle, summary);
+      }
+      continue;
+    }
+
+    // Historical / no-live-truth fallback: preserve existing projection semantics verbatim.
+    seat.live_status_source = 'historical';
     if (!a) continue;
 
     seat.sessions = [...a.sessions.values()].includes('unknown')
@@ -1099,9 +1598,9 @@ export function project(
       : [...a.sessions.values()].filter(s => ['working', 'waiting_human', 'blocked'].includes(s)).length;
     seat.needs_you = a.needs.size || a.states.size ? a.needs.size : null;
 
-    const tokens = [...latestUsage.values()].filter(u => u.seat === seat.id);
-    const totalTokens = tokens.length ? tokens.reduce((sum, u) => sum + u.tokens, 0) : null;
-    seat.usage_tokens = totalTokens !== null && Number.isFinite(totalTokens) ? (Object.is(totalTokens, -0) ? 0 : totalTokens) : null;
+    if (a.lastStateChangeAt !== null) {
+      seat.state_started_at = a.lastStateChangeAt;
+    }
 
     const states = [...a.states.values()];
     const health = sourcesById.get(a.source);
@@ -1270,7 +1769,13 @@ export function project(
     };
   });
   const safeVersion = typeof version === 'number' && Number.isFinite(version) ? version : 0;
-  return {
+  const activityBuckets =
+    options?.activityBuckets !== undefined
+      ? normalizeActivityBuckets(options.activityBuckets)
+      : Number.isFinite(atMs)
+        ? computeActivityBuckets(filtered, atMs)
+        : null;
+  const snapshot: Snapshot = {
     version: safeVersion,
     generated_at: at,
     mode: 'live',
@@ -1282,4 +1787,8 @@ export function project(
     links: links.map(sanitizeLinkRow),
     unlinked,
   };
+  if (activityBuckets !== null) {
+    snapshot.activity_buckets = activityBuckets;
+  }
+  return snapshot;
 }

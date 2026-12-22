@@ -40,11 +40,18 @@ import {
   HostActivityTracker,
   HOST_HEALTH_POLL_MS,
   createInitialHostHealth,
+  extractLiveAgentFromHostEvent,
   recordHostStatusEvent,
 } from './adapters/host-events';
 import { profileSignature, safeIdentifier, type Cursor } from './adapters/paged-sqlite';
 import { RecoveryGate } from './adapters/recovery-gate';
-import { project, type ProjectionMetadata } from './domain/projection';
+import {
+  project,
+  type LiveAgentRecord,
+  type LiveAgentState,
+  type LiveTruthOrigin,
+  type ProjectionMetadata,
+} from './domain/projection';
 import { sanitizeDisplayText, sanitizeProjectName } from './domain/display';
 import { toStrictJsonValue } from './domain/json-value';
 import { linkTupleKey } from './domain/links';
@@ -92,7 +99,15 @@ const MAX_PROFILE_BYTES = 16384;
 const MAX_MAP_ENTRIES = 128;
 const BASELINE_INTERVAL_MS = 5 * 60 * 1000;
 const HOST_METADATA_REFRESH_MS = 15_000;
-const MAX_AGENT_WORKSPACES = 64;
+const HOST_METADATA_ACTIVE_REFRESH_MS = 5_000;
+const LIVE_REFRESH_DEBOUNCE_MS = 250;
+const MAX_AGENT_WORKSPACES = 128;
+const HARD_MAX_AGENT_WORKSPACES = 256;
+const AGENTS_LIST_BATCH_SIZE = 6;
+const MAX_LIVE_HOST_OVERLAY = 512;
+const MAX_RECENT_HOST_WORKSPACES = 64;
+const MAX_SAFE_EPOCH_MS = 8.64e15;
+const LIVE_AGENT_STATE_SET = new Set<string>(['working', 'blocked', 'waiting', 'done']);
 const USAGE_LOOKBACK_MS = 48 * 3600 * 1000;
 const SNAPSHOT_PAGE_MARGIN_BYTES = 32 * 1024;
 const MIN_EVENTS_BUDGET_BYTES = 128 * 1024;
@@ -118,6 +133,20 @@ let lastHostMetadataAt = 0;
 let lastHostMetadataSig = '';
 let hostMetadataCache: HostMetadataSnapshot = {};
 let workspaceToProjectIdCache = new Map<string, string>();
+let rawWorkspaceSeatCache = new Map<string, SeatId>();
+let workspaceSeatsByWorkspaceIdCache: Record<string, SeatId> = {};
+let polledLiveAgentsCache: LiveAgentRecord[] = [];
+let hasLiveAgentsPoll = false;
+let liveHostOverlay = new Map<string, LiveAgentRecord>();
+let recentHostWorkspaceIds = new Set<string>();
+let liveRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+let liveRefreshInFlight = false;
+let liveRefreshQueued = false;
+let lastUiHeartbeatAt = 0;
+let hostBaseMetadataFields: Omit<
+  HostMetadataSnapshot,
+  'capturedAt' | 'liveAgents' | 'liveTruthAvailable' | 'liveTruthSource' | 'workspaceSeatsByWorkspaceId'
+> = {};
 let botItemProjectsCache: Record<string, { projectId: string; projectName?: string }> = {};
 let lastBotItemProjectsSig = '';
 let version = 0;
@@ -777,11 +806,16 @@ export function buildSnapshot(
     eventStore && Number.isFinite(atMs)
       ? eventStore.usageEventsSince(new Date(atMs - USAGE_LOOKBACK_MS).toISOString(), at)
       : undefined;
+  const activityBuckets =
+    eventStore && Number.isFinite(atMs)
+      ? eventStore.activityBuckets(at, { projectId: projectFilter ?? undefined })
+      : undefined;
   const effectiveMetadata = mergeIgnoredProjectMetadata(options?.metadata, eventStore);
   const projectOptions = {
     metadata: effectiveMetadata,
     usageEvents,
     timezone: options?.timezone,
+    ...(activityBuckets !== undefined ? { activityBuckets } : {}),
   };
 
   if (eventStore && usesPagination) {
@@ -873,9 +907,11 @@ export function saveCompactBaseline(
     Object.keys(botItemProjectsCache).length > 0
       ? { ...hostMetadataCache, itemProjectsByItemId: botItemProjectsCache }
       : hostMetadataCache;
+  const activityBuckets = Number.isFinite(atMs) ? eventStore.activityBuckets(at) : undefined;
   const projected = project(rawEvents, links, sources, at, snapshotVersion, {
     metadata: mergeIgnoredProjectMetadata(effectiveMeta, eventStore),
     usageEvents,
+    ...(activityBuckets !== undefined ? { activityBuckets } : {}),
   });
   const compact = {
     version: projected.version,
@@ -923,10 +959,24 @@ function saveHeartbeat(force = false) {
 }
 
 function clearHostMetadataCache() {
+  if (liveRefreshTimer) {
+    clearTimeout(liveRefreshTimer);
+    liveRefreshTimer = null;
+  }
+  liveRefreshInFlight = false;
+  liveRefreshQueued = false;
   lastHostMetadataAt = 0;
   lastHostMetadataSig = '';
+  lastUiHeartbeatAt = 0;
   hostMetadataCache = {};
+  hostBaseMetadataFields = {};
   workspaceToProjectIdCache = new Map<string, string>();
+  rawWorkspaceSeatCache = new Map<string, SeatId>();
+  workspaceSeatsByWorkspaceIdCache = {};
+  polledLiveAgentsCache = [];
+  hasLiveAgentsPoll = false;
+  liveHostOverlay = new Map<string, LiveAgentRecord>();
+  recentHostWorkspaceIds = new Set<string>();
   botItemProjectsCache = {};
   lastBotItemProjectsSig = '';
 }
@@ -951,6 +1001,34 @@ function sortedEntries(map: Readonly<Record<string, string>> | undefined): [stri
     .map(k => [k, map[k]]);
 }
 
+function canonicalLiveAgentEntries(
+  agents: readonly LiveAgentRecord[] | undefined,
+): (string | null)[][] {
+  if (!agents || agents.length === 0) return [];
+  return agents
+    .map(r => [
+      r.key,
+      r.state,
+      r.state_started_at ?? null,
+      r.origin,
+      r.session_id ?? null,
+      r.terminal_id ?? null,
+      r.pane_key ?? null,
+      r.workspace_id ?? null,
+      r.seat ?? null,
+      r.task_title ?? null,
+    ])
+    .sort((a, b) => {
+      for (let i = 0; i < a.length; i++) {
+        const av = a[i] ?? '';
+        const bv = b[i] ?? '';
+        if (av < bv) return -1;
+        if (av > bv) return 1;
+      }
+      return 0;
+    });
+}
+
 function hostMetadataSignature(meta: HostMetadataSnapshot): string {
   return JSON.stringify([
     sortedEntries(meta.projectNamesById),
@@ -959,6 +1037,10 @@ function hostMetadataSignature(meta: HostMetadataSnapshot): string {
     sortedEntries(meta.liveTaskTitlesByTerminalId),
     meta.ignoredProjectIds ?? [],
     meta.ignoredWorkspaceIds ?? [],
+    meta.liveTruthAvailable === true,
+    meta.liveTruthSource ?? null,
+    sortedEntries(meta.workspaceSeatsByWorkspaceId),
+    canonicalLiveAgentEntries(meta.liveAgents),
   ]);
 }
 
@@ -1017,6 +1099,279 @@ function loadConfiguredBotDirNames(): Set<string> {
   addMapKeys('orchestration', 'botSeatMap');
   addMapKeys('bot_items', 'botSeatMap');
   return names;
+}
+
+function loadConfiguredBotSeatMap(): Map<string, SeatId> {
+  const resolved = new Map<string, SeatId>();
+  const conflicts = new Set<string>();
+  const addSeatEntries = (source: 'session_domain' | 'orchestration' | 'bot_items', key: string) => {
+    try {
+      const cfg = readConfig(source);
+      const map = cfg?.[key];
+      if (!isPlainObject(map)) return;
+      for (const [rawKey, rawSeat] of Object.entries(map)) {
+        if (typeof rawSeat !== 'string' || !SEAT_SET.has(rawSeat)) continue;
+        const lower = rawKey.trim().toLowerCase();
+        if (!lower || conflicts.has(lower)) continue;
+        const prev = resolved.get(lower);
+        if (prev && prev !== rawSeat) {
+          resolved.delete(lower);
+          conflicts.add(lower);
+          continue;
+        }
+        resolved.set(lower, rawSeat as SeatId);
+      }
+    } catch {
+      // Missing or invalid profile config never blocks live seat mapping.
+    }
+  };
+  addSeatEntries('session_domain', 'launchDirSeatMap');
+  addSeatEntries('orchestration', 'botSeatMap');
+  addSeatEntries('bot_items', 'botSeatMap');
+  return resolved;
+}
+
+function extractBotHomeDirName(rawPath: unknown): string | null {
+  if (typeof rawPath !== 'string' || rawPath.length === 0) return null;
+  const normalized = rawPath.replace(/\\/g, '/').replace(/\/+$/, '');
+  const match = /(?:^|\/)\.orca\/bots\/([^/]+)$/i.exec(normalized);
+  if (match) return match[1].trim().toLowerCase();
+  if (normalized.toLowerCase().startsWith(`${BOT_HOMES_ROOT}/`)) {
+    const rest = normalized.slice(BOT_HOMES_ROOT.length + 1);
+    if (rest && !rest.includes('/')) return rest.trim().toLowerCase();
+  }
+  return null;
+}
+
+function mergeLiveRecord(existing: LiveAgentRecord, incoming: LiveAgentRecord): LiveAgentRecord {
+  const exObs = Date.parse(existing.observed_at) || 0;
+  const inObs = Date.parse(incoming.observed_at) || 0;
+  const winner =
+    inObs > exObs
+      ? incoming
+      : inObs < exObs
+        ? existing
+        : incoming.origin === 'host_event' && existing.origin !== 'host_event'
+          ? incoming
+          : existing;
+  const loser = winner === incoming ? existing : incoming;
+  const merged: LiveAgentRecord = {
+    key: winner.key,
+    state: winner.state,
+    state_started_at: winner.state_started_at ?? loser.state_started_at,
+    observed_at: winner.observed_at || loser.observed_at,
+    origin: winner.origin,
+  };
+  const sid = winner.session_id ?? loser.session_id;
+  const tid = winner.terminal_id ?? loser.terminal_id;
+  const pk = winner.pane_key ?? loser.pane_key;
+  const wid = winner.workspace_id ?? loser.workspace_id;
+  const seat = winner.seat ?? loser.seat;
+  const title = winner.task_title ?? loser.task_title;
+  if (sid) merged.session_id = sid;
+  if (tid) merged.terminal_id = tid;
+  if (pk) merged.pane_key = pk;
+  if (wid) merged.workspace_id = wid;
+  if (seat) merged.seat = seat;
+  if (title) merged.task_title = title;
+  return merged;
+}
+
+function findMatchingLiveRecordKey(
+  map: ReadonlyMap<string, LiveAgentRecord>,
+  record: LiveAgentRecord,
+): string | null {
+  if (map.has(record.key)) return record.key;
+  for (const [k, existing] of map) {
+    if (record.session_id && existing.session_id === record.session_id) return k;
+    if (record.terminal_id && existing.terminal_id === record.terminal_id) return k;
+    if (record.pane_key && existing.pane_key === record.pane_key) return k;
+  }
+  return null;
+}
+
+function upsertLiveRecord(map: Map<string, LiveAgentRecord>, record: LiveAgentRecord): void {
+  const matchKey = findMatchingLiveRecordKey(map, record);
+  if (matchKey !== null) {
+    const existing = map.get(matchKey)!;
+    const merged = mergeLiveRecord(existing, record);
+    if (matchKey !== merged.key) {
+      map.delete(matchKey);
+    }
+    map.set(merged.key, merged);
+    return;
+  }
+  map.set(record.key, record);
+}
+
+function trackRecentHostWorkspace(rawWsId: string): void {
+  if (recentHostWorkspaceIds.has(rawWsId)) {
+    recentHostWorkspaceIds.delete(rawWsId);
+  } else if (recentHostWorkspaceIds.size >= MAX_RECENT_HOST_WORKSPACES) {
+    const oldest = recentHostWorkspaceIds.values().next().value;
+    if (oldest !== undefined) recentHostWorkspaceIds.delete(oldest);
+  }
+  recentHostWorkspaceIds.add(rawWsId);
+}
+
+function upsertLiveHostOverlay(record: LiveAgentRecord): void {
+  const matchKey = findMatchingLiveRecordKey(liveHostOverlay, record);
+  if (matchKey !== null) {
+    const existing = liveHostOverlay.get(matchKey)!;
+    const merged = mergeLiveRecord(existing, record);
+    liveHostOverlay.delete(matchKey);
+    liveHostOverlay.set(merged.key, merged);
+    return;
+  }
+  if (liveHostOverlay.size >= MAX_LIVE_HOST_OVERLAY) {
+    const oldest = liveHostOverlay.keys().next().value;
+    if (oldest !== undefined) liveHostOverlay.delete(oldest);
+  }
+  liveHostOverlay.set(record.key, record);
+}
+
+function ingestAgentsListResponse(
+  raw: unknown,
+  context: {
+    workspaceId: string | null;
+    observedAt: string;
+    rawWorkspaceSeatMap: ReadonlyMap<string, SeatId>;
+    polledAgentsMap: Map<string, LiveAgentRecord>;
+    liveTaskTitlesBySessionId: Record<string, string>;
+    liveTaskTitlesByTerminalId: Record<string, string>;
+  },
+): void {
+  if (!isPlainObject(raw) || !Array.isArray(raw.agents)) return;
+  const rawWsId = context.workspaceId;
+  const safeWsId = rawWsId ? safeText(rawWsId) : null;
+  const wsSeat = rawWsId ? (context.rawWorkspaceSeatMap.get(rawWsId) ?? null) : null;
+  for (const agent of raw.agents) {
+    if (!isPlainObject(agent)) continue;
+    const taskObj = isPlainObject(agent.task) ? agent.task : null;
+    const liveTitle =
+      sanitizeDisplayText(taskObj?.title) ?? sanitizeDisplayText(agent.title);
+    const sessionId = safeText(agent.sessionId);
+    const terminalId = safeText(agent.terminalId);
+    if (liveTitle) {
+      if (sessionId) context.liveTaskTitlesBySessionId[sessionId] = liveTitle;
+      if (terminalId) context.liveTaskTitlesByTerminalId[terminalId] = liveTitle;
+    }
+    const rawState = typeof agent.state === 'string' ? agent.state : '';
+    if (!LIVE_AGENT_STATE_SET.has(rawState)) continue;
+    const state = rawState as LiveAgentState;
+    const rawStarted = agent.stateStartedAt;
+    const stateStartedAt =
+      typeof rawStarted === 'number' &&
+      Number.isFinite(rawStarted) &&
+      rawStarted >= 0 &&
+      rawStarted <= MAX_SAFE_EPOCH_MS
+        ? new Date(rawStarted).toISOString()
+        : null;
+    const key = sessionId
+      ? `session:${sessionId}`
+      : terminalId
+        ? `terminal:${terminalId}`
+        : `ws:${safeWsId ?? 'focused'}:${state}:${stateStartedAt ?? ''}`;
+    const record: LiveAgentRecord = {
+      key,
+      state,
+      state_started_at: stateStartedAt,
+      observed_at: context.observedAt,
+      origin: 'live_agents',
+    };
+    if (sessionId) record.session_id = sessionId;
+    if (terminalId) record.terminal_id = terminalId;
+    if (safeWsId) record.workspace_id = safeWsId;
+    if (wsSeat) record.seat = wsSeat;
+    if (liveTitle) record.task_title = liveTitle;
+    upsertLiveRecord(context.polledAgentsMap, record);
+  }
+}
+
+function composeHostMetadata(): { meta: HostMetadataSnapshot; changed: boolean } {
+  const mergedLiveMap = new Map<string, LiveAgentRecord>();
+  for (const polled of polledLiveAgentsCache) {
+    upsertLiveRecord(mergedLiveMap, polled);
+  }
+  for (const overlay of liveHostOverlay.values()) {
+    upsertLiveRecord(mergedLiveMap, overlay);
+  }
+  const mergedLiveAgents = [...mergedLiveMap.values()];
+
+  const liveTitlesBySession: Record<string, string> = {
+    ...(hostBaseMetadataFields.liveTaskTitlesBySessionId ?? {}),
+  };
+  const liveTitlesByTerminal: Record<string, string> = {
+    ...(hostBaseMetadataFields.liveTaskTitlesByTerminalId ?? {}),
+  };
+  for (const rec of mergedLiveAgents) {
+    if (!rec.task_title) continue;
+    if (rec.session_id) liveTitlesBySession[rec.session_id] = rec.task_title;
+    if (rec.terminal_id) liveTitlesByTerminal[rec.terminal_id] = rec.task_title;
+  }
+
+  const nextMeta: HostMetadataSnapshot = {};
+  if (hostBaseMetadataFields.projectNamesById) {
+    nextMeta.projectNamesById = hostBaseMetadataFields.projectNamesById;
+  }
+  if (hostBaseMetadataFields.projectNamesByWorkspaceId) {
+    nextMeta.projectNamesByWorkspaceId = hostBaseMetadataFields.projectNamesByWorkspaceId;
+  }
+  if (Object.keys(liveTitlesBySession).length > 0) {
+    nextMeta.liveTaskTitlesBySessionId = liveTitlesBySession;
+  }
+  if (Object.keys(liveTitlesByTerminal).length > 0) {
+    nextMeta.liveTaskTitlesByTerminalId = liveTitlesByTerminal;
+  }
+  if (hostBaseMetadataFields.ignoredProjectIds) {
+    nextMeta.ignoredProjectIds = hostBaseMetadataFields.ignoredProjectIds;
+  }
+  if (hostBaseMetadataFields.ignoredWorkspaceIds) {
+    nextMeta.ignoredWorkspaceIds = hostBaseMetadataFields.ignoredWorkspaceIds;
+  }
+  if (Object.keys(workspaceSeatsByWorkspaceIdCache).length > 0) {
+    nextMeta.workspaceSeatsByWorkspaceId = workspaceSeatsByWorkspaceIdCache;
+  }
+  const liveTruthAvailable = hasLiveAgentsPoll || liveHostOverlay.size > 0;
+  if (liveTruthAvailable) {
+    nextMeta.liveTruthAvailable = true;
+    const liveTruthSource: LiveTruthOrigin = hasLiveAgentsPoll ? 'live_agents' : 'host_event';
+    nextMeta.liveTruthSource = liveTruthSource;
+    nextMeta.liveAgents = mergedLiveAgents;
+  }
+
+  const nextSig = hostMetadataSignature(nextMeta);
+  const changed = nextSig !== lastHostMetadataSig;
+  nextMeta.capturedAt = now();
+  hostMetadataCache = nextMeta;
+  lastHostMetadataSig = nextSig;
+  return { meta: nextMeta, changed };
+}
+
+function scheduleFastLiveRefresh(orca: Host, delayMs = LIVE_REFRESH_DEBOUNCE_MS): void {
+  if (stopping || !orca.host.has('agents.list')) return;
+  if (liveRefreshInFlight) {
+    liveRefreshQueued = true;
+    return;
+  }
+  if (liveRefreshTimer) clearTimeout(liveRefreshTimer);
+  liveRefreshTimer = setTimeout(() => {
+    liveRefreshTimer = null;
+    if (stopping) return;
+    liveRefreshInFlight = true;
+    void refreshHostMetadata(orca, true)
+      .then(changed => {
+        if (!stopping && changed) publish(orca);
+      })
+      .catch(() => {})
+      .finally(() => {
+        liveRefreshInFlight = false;
+        if (liveRefreshQueued && !stopping) {
+          liveRefreshQueued = false;
+          scheduleFastLiveRefresh(orca, 0);
+        }
+      });
+  }, Math.max(0, delayMs));
 }
 
 function isBotHomeFolderName(name: string, configuredBotNames: ReadonlySet<string>): boolean {
@@ -1122,7 +1477,9 @@ function crossMapProfileProjectNames(
 async function refreshHostMetadata(orca: Host, force = false): Promise<boolean> {
   if (stopping) return false;
   const ts = Date.now();
-  if (!force && lastHostMetadataAt > 0 && ts - lastHostMetadataAt < HOST_METADATA_REFRESH_MS) {
+  const isUiActive = activity === 'active' || ts - lastUiHeartbeatAt <= 15_000;
+  const refreshIntervalMs = isUiActive ? HOST_METADATA_ACTIVE_REFRESH_MS : HOST_METADATA_REFRESH_MS;
+  if (!force && lastHostMetadataAt > 0 && ts - lastHostMetadataAt < refreshIntervalMs) {
     return false;
   }
   const hasProjectList = orca.host.has('project.list');
@@ -1142,7 +1499,10 @@ async function refreshHostMetadata(orca: Host, force = false): Promise<boolean> 
   const botHomeWorkspaceIds = new Set<string>();
   const botHomeRawWorkspaceIds = new Set<string>();
   const configuredBotNames = loadConfiguredBotDirNames();
+  const configuredBotSeatMap = loadConfiguredBotSeatMap();
   const wsToProjId = new Map<string, string>();
+  const nextRawWsSeatMap = new Map<string, SeatId>();
+  const nextSafeWsSeatMap: Record<string, SeatId> = {};
   const workspaceIds: string[] = [];
 
   if (hasProjectList) {
@@ -1169,35 +1529,75 @@ async function refreshHostMetadata(orca: Host, force = false): Promise<boolean> 
   if (hasWorkspaceList) {
     if (stopping) return false;
     try {
-      const raw = await orca.host.call('workspace.list', toStrictJsonValue({ includeStatus: false }));
+      const supportsStatus = orca.api.major > 1 || (orca.api.major === 1 && orca.api.minor >= 7);
+      let raw: unknown;
+      if (supportsStatus) {
+        try {
+          raw = await orca.host.call('workspace.list', toStrictJsonValue({ includeStatus: true }));
+        } catch {
+          if (stopping) return false;
+          raw = await orca.host.call('workspace.list', toStrictJsonValue({ includeStatus: false }));
+        }
+      } else {
+        raw = await orca.host.call('workspace.list', toStrictJsonValue({ includeStatus: false }));
+      }
       if (stopping) return false;
       if (isPlainObject(raw) && Array.isArray(raw.workspaces)) {
         const seenWorkspaceIds = new Set<string>();
-        const priorityWorkspaceIds: string[] = [];
-        const otherWorkspaceIds: string[] = [];
+        const botHomeWorkspaceIdsList: string[] = [];
+        const activeWorkspaceEntries: { id: string; lastActivityAt: number }[] = [];
+        const otherWorkspaceEntries: { id: string; lastActivityAt: number }[] = [];
         for (const ws of raw.workspaces) {
           if (!isPlainObject(ws)) continue;
           const rawWsId = isRawWorkspaceId(ws.id) ? ws.id : null;
           const safeWsId = safeText(ws.id);
           const projId = safeText(ws.projectId) ?? extractWorkspaceProjectPrefix(rawWsId);
+          const wsPath = ws.path ?? ws.rootPath ?? ws.directory;
           const isBotHome = Boolean(
             (projId && botHomeProjectIds.has(projId)) || isBotHomeEntry(ws, configuredBotNames),
           );
+          const statusObj = isPlainObject(ws.status) ? ws.status : null;
+          const statusState = typeof statusObj?.state === 'string' ? statusObj.state : '';
+          const terminalCount =
+            typeof statusObj?.terminalCount === 'number' && Number.isFinite(statusObj.terminalCount)
+              ? statusObj.terminalCount
+              : 0;
+          const lastActivityAt =
+            typeof statusObj?.lastActivityAt === 'number' && Number.isFinite(statusObj.lastActivityAt)
+              ? statusObj.lastActivityAt
+              : 0;
           const isActive =
+            statusState === 'working' ||
+            statusState === 'permission' ||
+            statusState === 'active' ||
+            terminalCount > 0 ||
             ws.active === true ||
             ws.isActive === true ||
             ws.isCurrent === true ||
             ws.open === true;
-          // Prioritize bot-home and active workspaces, then retain newest tail worktrees so live task titles still flow.
+
           if (rawWsId && !seenWorkspaceIds.has(rawWsId)) {
             seenWorkspaceIds.add(rawWsId);
-            if (isBotHome || isActive) priorityWorkspaceIds.push(rawWsId);
-            else otherWorkspaceIds.push(rawWsId);
+            if (isBotHome) {
+              botHomeWorkspaceIdsList.push(rawWsId);
+            } else if (isActive) {
+              activeWorkspaceEntries.push({ id: rawWsId, lastActivityAt });
+            } else {
+              otherWorkspaceEntries.push({ id: rawWsId, lastActivityAt });
+            }
           }
           if (isBotHome) {
             if (rawWsId) botHomeRawWorkspaceIds.add(rawWsId);
             if (safeWsId) botHomeWorkspaceIds.add(safeWsId);
             if (projId) botHomeProjectIds.add(projId);
+            if (isBotHomePath(wsPath)) {
+              const dirName = extractBotHomeDirName(wsPath);
+              const mappedSeat = dirName ? configuredBotSeatMap.get(dirName) : undefined;
+              if (mappedSeat) {
+                if (rawWsId) nextRawWsSeatMap.set(rawWsId, mappedSeat);
+                if (safeWsId) nextSafeWsSeatMap[safeWsId] = mappedSeat;
+              }
+            }
             continue;
           }
           const wsProjectName = sanitizeProjectName(ws.project);
@@ -1215,11 +1615,17 @@ async function refreshHostMetadata(orca: Host, force = false): Promise<boolean> 
             projectNamesById[projId] = resolvedName;
           }
         }
-        workspaceIds.push(...priorityWorkspaceIds.slice(0, MAX_AGENT_WORKSPACES));
-        const remainingWorkspaceSlots = MAX_AGENT_WORKSPACES - workspaceIds.length;
-        if (remainingWorkspaceSlots > 0) {
-          workspaceIds.push(...otherWorkspaceIds.slice(-remainingWorkspaceSlots));
-        }
+        activeWorkspaceEntries.sort((a, b) => b.lastActivityAt - a.lastActivityAt);
+        otherWorkspaceEntries.sort((a, b) => b.lastActivityAt - a.lastActivityAt);
+
+        const pushUnique = (id: string, limit: number) => {
+          if (workspaceIds.length >= limit || workspaceIds.includes(id)) return;
+          workspaceIds.push(id);
+        };
+        for (const id of botHomeWorkspaceIdsList) pushUnique(id, HARD_MAX_AGENT_WORKSPACES);
+        for (const entry of activeWorkspaceEntries) pushUnique(entry.id, HARD_MAX_AGENT_WORKSPACES);
+        for (const id of recentHostWorkspaceIds) pushUnique(id, HARD_MAX_AGENT_WORKSPACES);
+        for (const entry of otherWorkspaceEntries) pushUnique(entry.id, MAX_AGENT_WORKSPACES);
       }
     } catch {
       if (stopping) return false;
@@ -1248,12 +1654,24 @@ async function refreshHostMetadata(orca: Host, force = false): Promise<boolean> 
   for (const pid of botHomeProjectIds) delete projectNamesById[pid];
   for (const wid of botHomeWorkspaceIds) delete projectNamesByWorkspaceId[wid];
 
+  let agentsListSucceeded = false;
+  const polledAgentsMap = new Map<string, LiveAgentRecord>();
+  const pollStartedAt = now();
+
   if (hasAgentsList) {
     if (stopping) return false;
     try {
       const raw = await orca.host.call('agents.list', toStrictJsonValue({}));
       if (stopping) return false;
-      recordAgentsIntoMap(raw, liveTaskTitlesBySessionId, liveTaskTitlesByTerminalId);
+      agentsListSucceeded = true;
+      ingestAgentsListResponse(raw, {
+        workspaceId: null,
+        observedAt: pollStartedAt,
+        rawWorkspaceSeatMap: nextRawWsSeatMap,
+        polledAgentsMap,
+        liveTaskTitlesBySessionId,
+        liveTaskTitlesByTerminalId,
+      });
     } catch {
       if (stopping) return false;
     }
@@ -1261,57 +1679,105 @@ async function refreshHostMetadata(orca: Host, force = false): Promise<boolean> 
     const supportsWorkspaceAgents =
       orca.api.major > 1 || (orca.api.major === 1 && orca.api.minor >= 10);
     if (supportsWorkspaceAgents && workspaceIds.length > 0) {
-      for (const wsId of workspaceIds) {
+      for (let i = 0; i < workspaceIds.length; i += AGENTS_LIST_BATCH_SIZE) {
         if (stopping) return false;
-        try {
-          const raw = await orca.host.call('agents.list', toStrictJsonValue({ workspaceId: wsId }));
-          if (stopping) return false;
-          recordAgentsIntoMap(raw, liveTaskTitlesBySessionId, liveTaskTitlesByTerminalId);
-        } catch {
-          if (stopping) return false;
+        const batch = workspaceIds.slice(i, i + AGENTS_LIST_BATCH_SIZE);
+        const results = await Promise.all(
+          batch.map(async wsId => {
+            try {
+              const raw = await orca.host.call('agents.list', toStrictJsonValue({ workspaceId: wsId }));
+              return { wsId, ok: true as const, raw };
+            } catch {
+              return { wsId, ok: false as const, raw: null };
+            }
+          }),
+        );
+        if (stopping) return false;
+        for (const res of results) {
+          if (!res.ok) continue;
+          agentsListSucceeded = true;
+          ingestAgentsListResponse(res.raw, {
+            workspaceId: res.wsId,
+            observedAt: pollStartedAt,
+            rawWorkspaceSeatMap: nextRawWsSeatMap,
+            polledAgentsMap,
+            liveTaskTitlesBySessionId,
+            liveTaskTitlesByTerminalId,
+          });
         }
       }
     }
   }
 
   if (stopping) return false;
-  const nextMeta: HostMetadataSnapshot = {};
-  if (Object.keys(projectNamesById).length > 0) nextMeta.projectNamesById = projectNamesById;
+  const nextBase: typeof hostBaseMetadataFields = {};
+  if (Object.keys(projectNamesById).length > 0) nextBase.projectNamesById = projectNamesById;
   if (Object.keys(projectNamesByWorkspaceId).length > 0) {
-    nextMeta.projectNamesByWorkspaceId = projectNamesByWorkspaceId;
+    nextBase.projectNamesByWorkspaceId = projectNamesByWorkspaceId;
   }
   if (Object.keys(liveTaskTitlesBySessionId).length > 0) {
-    nextMeta.liveTaskTitlesBySessionId = liveTaskTitlesBySessionId;
+    nextBase.liveTaskTitlesBySessionId = liveTaskTitlesBySessionId;
   }
   if (Object.keys(liveTaskTitlesByTerminalId).length > 0) {
-    nextMeta.liveTaskTitlesByTerminalId = liveTaskTitlesByTerminalId;
+    nextBase.liveTaskTitlesByTerminalId = liveTaskTitlesByTerminalId;
   }
   if (botHomeProjectIds.size > 0) {
-    nextMeta.ignoredProjectIds = [...botHomeProjectIds].sort();
+    nextBase.ignoredProjectIds = [...botHomeProjectIds].sort();
   }
   if (botHomeWorkspaceIds.size > 0) {
     const safeIgnored = [...botHomeWorkspaceIds].filter(id => safeText(id) !== null).sort();
     if (safeIgnored.length > 0) {
-      nextMeta.ignoredWorkspaceIds = safeIgnored;
+      nextBase.ignoredWorkspaceIds = safeIgnored;
     }
   }
-  const nextSig = hostMetadataSignature(nextMeta);
-  const changed = nextSig !== lastHostMetadataSig;
-  nextMeta.capturedAt = now();
-  hostMetadataCache = nextMeta;
+
+  hostBaseMetadataFields = nextBase;
   workspaceToProjectIdCache = wsToProjId;
-  lastHostMetadataSig = nextSig;
+  rawWorkspaceSeatCache = nextRawWsSeatMap;
+  workspaceSeatsByWorkspaceIdCache = nextSafeWsSeatMap;
+
+  if (agentsListSucceeded) {
+    polledLiveAgentsCache = [...polledAgentsMap.values()];
+    hasLiveAgentsPoll = true;
+    const pollStartedMs = Date.parse(pollStartedAt);
+    for (const [key, entry] of [...liveHostOverlay.entries()]) {
+      const entryObsMs = Date.parse(entry.observed_at);
+      if (Number.isFinite(entryObsMs) && Number.isFinite(pollStartedMs) && entryObsMs <= pollStartedMs) {
+        liveHostOverlay.delete(key);
+      }
+    }
+  }
+
+  const { changed } = composeHostMetadata();
   return changed;
 }
 
 function recordHostEvent(orca: Host, p: Record<string, unknown>) {
   if (!store) return;
+  const observedAt = now();
   const result = recordHostStatusEvent(store, hostActivity, health, p, {
-    observedAt: now(),
+    observedAt,
     workspaceProjectMap: workspaceToProjectIdCache,
   });
   activity = result.activity;
-  if (result.inserted) publish(orca);
+
+  let overlayChanged = false;
+  const extracted = extractLiveAgentFromHostEvent(p, {
+    observedAt,
+    workspaceSeatMap: rawWorkspaceSeatCache,
+  });
+  if (extracted) {
+    for (const rawWsId of extracted.rawWorkspaceIds) {
+      trackRecentHostWorkspace(rawWsId);
+    }
+    upsertLiveHostOverlay(extracted.record);
+    overlayChanged = composeHostMetadata().changed;
+  }
+
+  if (result.inserted || overlayChanged) publish(orca);
+  if (result.recorded && orca.host.has('agents.list')) {
+    scheduleFastLiveRefresh(orca);
+  }
 }
 
 function isValidConfigPath(value: unknown): value is string {
@@ -1885,7 +2351,10 @@ export default async function activate(orca: Host) {
   orca.panels.handle('snapshot.get', (input?: SnapshotRequest) => toStrictJsonValue(snapshot(input)));
   orca.panels.handle('events.page', (input?: EventsPageRequest) => toStrictJsonValue(pagination.readIpcPage(input)));
   orca.panels.handle('ui.heartbeat', (input: { view?: string }) => {
-    if (input?.view === 'editor' || input?.view === 'panel') scheduler.heartbeat(input.view);
+    if (input?.view === 'editor' || input?.view === 'panel') {
+      scheduler.heartbeat(input.view);
+      lastUiHeartbeatAt = Date.now();
+    }
     return toStrictJsonValue({ ok: true });
   });
   orca.panels.handle('cockpit.open', () =>
@@ -1896,6 +2365,9 @@ export default async function activate(orca: Host) {
   );
   orca.commands.register('refresh', () => {
     publish(orca);
+    if (orca.host.has('agents.list')) {
+      scheduleFastLiveRefresh(orca, 0);
+    }
     return toStrictJsonValue({ ok: true });
   });
   orca.events.on('agent.status.changed', p => {
