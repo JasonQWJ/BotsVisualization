@@ -109,6 +109,8 @@ const MAX_LIVE_HOST_OVERLAY = 512;
 const MAX_RECENT_HOST_WORKSPACES = 64;
 const MAX_SAFE_EPOCH_MS = 8.64e15;
 const LIVE_AGENT_STATE_SET = new Set<string>(['working', 'blocked', 'waiting', 'done']);
+const WORKSPACE_NOT_FOUND_RE =
+  /\bno\s+workspace\s+has\s+this\s+id\b|\bworkspace\s+(?:not\s+found|does\s+not\s+exist|doesn't\s+exist|missing|unknown|deleted|removed)\b|\b(?:unknown|missing|invalid)\s+workspace(?:\s+id)?\b|\bworkspace_not_found\b/i;
 const USAGE_LOOKBACK_MS = 48 * 3600 * 1000;
 const SNAPSHOT_PAGE_MARGIN_BYTES = 32 * 1024;
 const MIN_EVENTS_BUDGET_BYTES = 128 * 1024;
@@ -1279,6 +1281,89 @@ function trackRecentHostWorkspace(rawWsId: string): void {
   recentHostWorkspaceIds.add(rawWsId);
 }
 
+function isWorkspaceNotFoundError(err: unknown, depth = 0): boolean {
+  if (depth > 3 || err === null || err === undefined) return false;
+  if (typeof err === 'string') return WORKSPACE_NOT_FOUND_RE.test(err);
+  if (typeof err !== 'object') return false;
+  const obj = err as Record<string, unknown>;
+  for (const key of ['message', 'code', 'error'] as const) {
+    const val = obj[key];
+    if (typeof val === 'string' && WORKSPACE_NOT_FOUND_RE.test(val)) return true;
+  }
+  return (
+    isWorkspaceNotFoundError(obj.cause, depth + 1) ||
+    isWorkspaceNotFoundError(obj.data, depth + 1) ||
+    (isPlainObject(obj.error) && isWorkspaceNotFoundError(obj.error, depth + 1))
+  );
+}
+
+function updateOverlayWorkspaceRef(
+  key: string,
+  entry: LiveAgentRecord,
+  remainingRawIds: string[],
+  dropEntryWsId: boolean,
+): void {
+  if (liveHostOverlayMeta.has(key)) {
+    liveHostOverlayMeta.set(key, { rawWorkspaceIds: remainingRawIds });
+  }
+  if (!dropEntryWsId) return;
+  const nextSafeWsId = remainingRawIds.map(id => safeText(id)).find((id): id is string => id !== null);
+  if (nextSafeWsId) {
+    liveHostOverlay.set(key, { ...entry, workspace_id: nextSafeWsId });
+  } else {
+    const { workspace_id: _removed, ...rest } = entry;
+    liveHostOverlay.set(key, rest);
+  }
+}
+
+function pruneRemovedWorkspaces(seenWorkspaceIds: ReadonlySet<string>, startedAtMs: number): void {
+  for (const id of [...recentHostWorkspaceIds]) {
+    if (!seenWorkspaceIds.has(id)) recentHostWorkspaceIds.delete(id);
+  }
+  for (const wsId of [...polledAgentsByWorkspace.keys()]) {
+    if (wsId !== '__focused__' && !seenWorkspaceIds.has(wsId)) {
+      polledAgentsByWorkspace.delete(wsId);
+    }
+  }
+  for (const [key, entry] of [...liveHostOverlay.entries()]) {
+    const entryObsMs = Date.parse(entry.observed_at);
+    if (Number.isFinite(entryObsMs) && entryObsMs > startedAtMs) continue;
+    const meta = liveHostOverlayMeta.get(key);
+    const rawIds = meta?.rawWorkspaceIds ?? [];
+    if (rawIds.length === 0 && !entry.workspace_id) continue;
+    const remainingRawIds = rawIds.filter(id => seenWorkspaceIds.has(id));
+    const entryWsAlive = Boolean(entry.workspace_id && seenWorkspaceIds.has(entry.workspace_id));
+    if (remainingRawIds.length === 0 && !entryWsAlive) {
+      liveHostOverlay.delete(key);
+      liveHostOverlayMeta.delete(key);
+    } else if (remainingRawIds.length !== rawIds.length || (entry.workspace_id && !entryWsAlive)) {
+      updateOverlayWorkspaceRef(key, entry, remainingRawIds, Boolean(entry.workspace_id && !entryWsAlive));
+    }
+  }
+}
+
+function evictWorkspaceId(wsId: string, liveWorkspaceIds: ReadonlySet<string>): void {
+  recentHostWorkspaceIds.delete(wsId);
+  polledAgentsByWorkspace.delete(wsId);
+  for (const [key, entry] of [...liveHostOverlay.entries()]) {
+    const meta = liveHostOverlayMeta.get(key);
+    const rawIds = meta?.rawWorkspaceIds ?? [];
+    const matchedRaw = rawIds.includes(wsId);
+    const matchedEntryWs = entry.workspace_id === wsId;
+    if (!matchedRaw && !matchedEntryWs) continue;
+    const remainingRawIds = rawIds.filter(id => id !== wsId);
+    const hasKnownLiveWs =
+      remainingRawIds.some(id => liveWorkspaceIds.has(id)) ||
+      Boolean(!matchedEntryWs && entry.workspace_id && liveWorkspaceIds.has(entry.workspace_id));
+    if (!hasKnownLiveWs) {
+      liveHostOverlay.delete(key);
+      liveHostOverlayMeta.delete(key);
+    } else {
+      updateOverlayWorkspaceRef(key, entry, remainingRawIds, matchedEntryWs);
+    }
+  }
+}
+
 function upsertLiveHostOverlay(record: LiveAgentRecord, rawWorkspaceIds: readonly string[] = []): void {
   const normalized: LiveAgentRecord = { ...record, key: canonicalLiveKey(record) };
   const matchKeys = findMatchingLiveRecordKeys(liveHostOverlay, normalized);
@@ -1633,10 +1718,13 @@ async function refreshHostMetadata(orca: Host, force = false): Promise<boolean> 
   let workspaceListSucceeded = false;
   let workspaceListTruncated = false;
   let droppedWorkspaceCount = 0;
+  const seenWorkspaceIds = new Set<string>();
+  let workspaceListStartedMs = ts;
 
   if (hasWorkspaceList) {
     if (stopping) return false;
     try {
+      workspaceListStartedMs = Date.now();
       const supportsStatus = orca.api.major > 1 || (orca.api.major === 1 && orca.api.minor >= 7);
       let raw: unknown;
       if (supportsStatus) {
@@ -1653,7 +1741,6 @@ async function refreshHostMetadata(orca: Host, force = false): Promise<boolean> 
       if (isPlainObject(raw) && Array.isArray(raw.workspaces)) {
         workspaceListSucceeded = true;
         workspaceListTruncated = raw.truncated === true;
-        const seenWorkspaceIds = new Set<string>();
         const botHomeWorkspaceIdsList: string[] = [];
         const activeWorkspaceEntries: { id: string; lastActivityAt: number }[] = [];
         const otherWorkspaceEntries: { id: string; lastActivityAt: number }[] = [];
@@ -1735,21 +1822,29 @@ async function refreshHostMetadata(orca: Host, force = false): Promise<boolean> 
         for (const id of botHomeWorkspaceIdsList) pushUnique(id, HARD_MAX_AGENT_WORKSPACES);
         for (const entry of activeWorkspaceEntries) pushUnique(entry.id, HARD_MAX_AGENT_WORKSPACES);
         for (const entry of otherWorkspaceEntries) pushUnique(entry.id, MAX_AGENT_WORKSPACES);
-        let includedFromList = 0;
-        for (const id of workspaceIds) {
-          if (seenWorkspaceIds.has(id)) includedFromList++;
-        }
-        droppedWorkspaceCount = Math.max(0, seenWorkspaceIds.size - includedFromList);
       }
     } catch {
       if (stopping) return false;
     }
   }
 
-  // Always include recently observed host workspaces even if workspace.list is absent or fails.
+  const authoritativeWorkspaceList = workspaceListSucceeded && !workspaceListTruncated;
+  if (authoritativeWorkspaceList) {
+    pruneRemovedWorkspaces(seenWorkspaceIds, workspaceListStartedMs);
+  }
+
+  // Include recently observed host workspaces unless authoritative workspace.list confirms removal.
   for (const id of recentHostWorkspaceIds) {
     if (workspaceIds.length >= HARD_MAX_AGENT_WORKSPACES) break;
+    if (authoritativeWorkspaceList && !seenWorkspaceIds.has(id)) continue;
     if (!workspaceIds.includes(id)) workspaceIds.push(id);
+  }
+  if (workspaceListSucceeded) {
+    let includedFromList = 0;
+    for (const id of workspaceIds) {
+      if (seenWorkspaceIds.has(id)) includedFromList++;
+    }
+    droppedWorkspaceCount = Math.max(0, seenWorkspaceIds.size - includedFromList);
   }
 
   crossMapProfileProjectNames(
@@ -1779,6 +1874,7 @@ async function refreshHostMetadata(orca: Host, force = false): Promise<boolean> 
   let focusedPollSucceeded = false;
   const succeededWorkspaceIds = new Set<string>();
   const failedWorkspaceIds = new Set<string>();
+  const notFoundWorkspaceIds = new Set<string>();
   const freshByWorkspace = new Map<string, LiveAgentRecord[]>();
   const freshMatchedSessionIds = new Set<string>();
   const freshMatchedTerminalIds = new Set<string>();
@@ -1817,15 +1913,24 @@ async function refreshHostMetadata(orca: Host, force = false): Promise<boolean> 
             try {
               const raw = await orca.host.call('agents.list', toStrictJsonValue({ workspaceId: wsId }));
               return { wsId, ok: true as const, raw };
-            } catch {
-              return { wsId, ok: false as const, raw: null };
+            } catch (err) {
+              return {
+                wsId,
+                ok: false as const,
+                raw: null,
+                notFound: isWorkspaceNotFoundError(err),
+              };
             }
           }),
         );
         if (stopping) return false;
         for (const res of results) {
           if (!res.ok) {
-            failedWorkspaceIds.add(res.wsId);
+            if (res.notFound) {
+              notFoundWorkspaceIds.add(res.wsId);
+            } else {
+              failedWorkspaceIds.add(res.wsId);
+            }
             continue;
           }
           succeededWorkspaceIds.add(res.wsId);
@@ -1842,6 +1947,13 @@ async function refreshHostMetadata(orca: Host, force = false): Promise<boolean> 
             matchedPaneKeys: freshMatchedPaneKeys,
           });
           freshByWorkspace.set(res.wsId, [...wsMap.values()]);
+        }
+      }
+      if (notFoundWorkspaceIds.size > 0) {
+        for (const wsId of notFoundWorkspaceIds) seenWorkspaceIds.delete(wsId);
+        const liveWorkspaceIds = new Set<string>([...seenWorkspaceIds, ...succeededWorkspaceIds]);
+        for (const wsId of notFoundWorkspaceIds) {
+          evictWorkspaceId(wsId, liveWorkspaceIds);
         }
       }
     }
@@ -1952,8 +2064,13 @@ function recordHostEvent(orca: Host, p: Record<string, unknown>) {
     workspaceSeatMap: rawWorkspaceSeatCache,
   });
   if (extracted) {
-    for (const rawWsId of extracted.rawWorkspaceIds) {
-      trackRecentHostWorkspace(rawWsId);
+    const preferredWsId = isRawWorkspaceId(p.workspaceListId)
+      ? p.workspaceListId
+      : isRawWorkspaceId(p.workspaceId)
+        ? p.workspaceId
+        : null;
+    if (preferredWsId) {
+      trackRecentHostWorkspace(preferredWsId);
     }
     upsertLiveHostOverlay(extracted.record, extracted.rawWorkspaceIds);
     overlayChanged = composeHostMetadata().changed;

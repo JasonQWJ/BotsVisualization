@@ -241,16 +241,47 @@ function mergeLiveAgentRecords(existing: LiveAgentRecord, incoming: LiveAgentRec
   return merged;
 }
 
-function deduplicateLiveAgents(records: readonly LiveAgentRecord[]): LiveAgentRecord[] {
+interface SessionAliasMaps {
+  nativeConvBySessionId: ReadonlyMap<string, ReadonlySet<string>>;
+  sessionIdsByNativeConv: ReadonlyMap<string, ReadonlySet<string>>;
+}
+
+function collectLinkedSessionIds(
+  seeds: readonly (string | null | undefined)[],
+  aliases?: SessionAliasMaps,
+): string[] {
+  const result: string[] = [];
+  const seen = new Set<string>();
+  const add = (id: string | null | undefined) => {
+    if (typeof id !== 'string' || id.length === 0 || seen.has(id) || seen.size >= 32) return;
+    seen.add(id);
+    result.push(id);
+  };
+  for (const seed of seeds) add(seed);
+  if (aliases) {
+    for (let i = 0; i < result.length && seen.size < 32; i++) {
+      const id = result[i];
+      for (const convId of aliases.nativeConvBySessionId.get(id) ?? []) add(convId);
+      for (const sid of aliases.sessionIdsByNativeConv.get(id) ?? []) add(sid);
+    }
+  }
+  return result;
+}
+
+function deduplicateLiveAgents(
+  records: readonly LiveAgentRecord[],
+  sessionAliases?: SessionAliasMaps,
+): LiveAgentRecord[] {
   const byCanonicalKey = new Map<string, LiveAgentRecord>();
   const keyBySessionId = new Map<string, string>();
   const keyByTerminalId = new Map<string, string>();
   const keyByPaneKey = new Map<string, string>();
 
   const registerIndices = (key: string, rec: LiveAgentRecord) => {
-    if (rec.session_id) keyBySessionId.set(rec.session_id, key);
     const paneSid = extractStructuredSessionIdFromPaneKey(rec.pane_key);
-    if (paneSid) keyBySessionId.set(paneSid, key);
+    for (const sid of collectLinkedSessionIds([rec.session_id, paneSid], sessionAliases)) {
+      keyBySessionId.set(sid, key);
+    }
     if (rec.terminal_id) keyByTerminalId.set(rec.terminal_id, key);
     if (rec.pane_key) keyByPaneKey.set(rec.pane_key, key);
   };
@@ -286,13 +317,9 @@ function deduplicateLiveAgents(records: readonly LiveAgentRecord[]): LiveAgentRe
 
     const matchedKeys = new Set<string>();
     if (byCanonicalKey.has(candidate.key)) matchedKeys.add(candidate.key);
-    if (candidate.session_id) {
-      const hit = keyBySessionId.get(candidate.session_id);
-      if (hit && byCanonicalKey.has(hit)) matchedKeys.add(hit);
-    }
     const paneSid = extractStructuredSessionIdFromPaneKey(candidate.pane_key);
-    if (paneSid) {
-      const hit = keyBySessionId.get(paneSid);
+    for (const sid of collectLinkedSessionIds([candidate.session_id, paneSid], sessionAliases)) {
+      const hit = keyBySessionId.get(sid);
       if (hit && byCanonicalKey.has(hit)) matchedKeys.add(hit);
     }
     if (candidate.terminal_id) {
@@ -1090,6 +1117,7 @@ export function project(
       addLinkPair(sessionIdsByNativeConv, l.from_id, l.to_id);
     }
   }
+  const sessionAliases: SessionAliasMaps = { nativeConvBySessionId, sessionIdsByNativeConv };
 
   const lookupLiveTaskTitle = (
     sessionId: unknown,
@@ -1505,7 +1533,7 @@ export function project(
 
   const liveRecordsBySeat = new Map<SeatId, LiveAgentRecord[]>();
   if (liveTruthAvailable && hasLiveAgentsArray) {
-    const dedupedLive = deduplicateLiveAgents(metadata!.liveAgents!);
+    const dedupedLive = deduplicateLiveAgents(metadata!.liveAgents!, sessionAliases);
     for (const rec of dedupedLive) {
       let resolvedSeat: SeatId | null = null;
       let conflict = false;
@@ -1611,9 +1639,10 @@ export function project(
 
       const liveResolvedNonWaitingSessionIds = new Set<string>();
       for (const rec of [...workingRecs, ...doneRecs]) {
-        if (rec.session_id) liveResolvedNonWaitingSessionIds.add(rec.session_id);
         const paneSid = extractStructuredSessionIdFromPaneKey(rec.pane_key);
-        if (paneSid) liveResolvedNonWaitingSessionIds.add(paneSid);
+        for (const sid of collectLinkedSessionIds([rec.session_id, paneSid], sessionAliases)) {
+          liveResolvedNonWaitingSessionIds.add(sid);
+        }
       }
 
       const activeBotItemNeeds: [
@@ -1638,9 +1667,16 @@ export function project(
       }
 
       const waitingNeedKeys = new Set<string>();
-      for (const rec of waitingRecs) waitingNeedKeys.add(recordNeedKey(rec));
+      const liveWaitingSessionIds = new Set<string>();
+      for (const rec of waitingRecs) {
+        waitingNeedKeys.add(recordNeedKey(rec));
+        const paneSid = extractStructuredSessionIdFromPaneKey(rec.pane_key);
+        for (const sid of collectLinkedSessionIds([rec.session_id, paneSid], sessionAliases)) {
+          liveWaitingSessionIds.add(sid);
+        }
+      }
       for (const [itemKey, entry] of activeBotItemNeeds) {
-        if (entry.sessionId && waitingNeedKeys.has(`session:${entry.sessionId}`)) continue;
+        if (entry.sessionId && liveWaitingSessionIds.has(entry.sessionId)) continue;
         waitingNeedKeys.add(`bot_item:${itemKey}`);
       }
       const workingNeedKeys = new Set<string>(waitingNeedKeys);
