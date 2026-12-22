@@ -62,7 +62,18 @@ export interface ProjectionMetadata {
   liveAgents?: readonly LiveAgentRecord[];
   liveTruthAvailable?: boolean;
   liveTruthSource?: LiveTruthOrigin;
+  liveTruthGlobalCoverage?: boolean;
   workspaceSeatsByWorkspaceId?: Readonly<Record<string, SeatId>>;
+}
+
+const STRUCTURED_PANE_SESSION_RE =
+  /^structured-agent-session-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:$|:)/i;
+
+/** Browser-safe extractor for `structured-agent-session-<uuid>` prefixes inside host `pane_key` values. */
+export function extractStructuredSessionIdFromPaneKey(paneKey: unknown): string | null {
+  if (typeof paneKey !== 'string' || paneKey.length === 0) return null;
+  const match = STRUCTURED_PANE_SESSION_RE.exec(paneKey);
+  return match ? match[1] : null;
 }
 
 export interface ProjectOptions {
@@ -195,18 +206,59 @@ function isNewerLiveRecord(candidate: LiveAgentRecord, existing: LiveAgentRecord
   return LIVE_STATE_RANK[candidate.state] > LIVE_STATE_RANK[existing.state];
 }
 
+function canonicalLiveKey(record: LiveAgentRecord): string {
+  const paneSid = extractStructuredSessionIdFromPaneKey(record.pane_key);
+  const effSid = record.session_id ?? paneSid;
+  if (effSid) return `session:${effSid}`;
+  if (record.terminal_id) return `terminal:${record.terminal_id}`;
+  if (record.pane_key) return `pane:${record.pane_key}`;
+  return record.key;
+}
+
+function mergeLiveAgentRecords(existing: LiveAgentRecord, incoming: LiveAgentRecord): LiveAgentRecord {
+  const winner = isNewerLiveRecord(incoming, existing) ? incoming : existing;
+  const loser = winner === incoming ? existing : incoming;
+  const merged: LiveAgentRecord = {
+    key: winner.key,
+    state: winner.state,
+    state_started_at: winner.state_started_at ?? loser.state_started_at,
+    observed_at: winner.observed_at || loser.observed_at,
+    origin: winner.origin,
+  };
+  const sid = winner.session_id ?? loser.session_id;
+  const tid = winner.terminal_id ?? loser.terminal_id;
+  const pk = winner.pane_key ?? loser.pane_key;
+  const wid = winner.workspace_id ?? loser.workspace_id;
+  const seat = winner.seat ?? loser.seat;
+  const title = winner.task_title ?? loser.task_title;
+  if (sid) merged.session_id = sid;
+  if (tid) merged.terminal_id = tid;
+  if (pk) merged.pane_key = pk;
+  if (wid) merged.workspace_id = wid;
+  if (seat) merged.seat = seat;
+  if (title) merged.task_title = title;
+  merged.key = canonicalLiveKey(merged);
+  return merged;
+}
+
 function deduplicateLiveAgents(records: readonly LiveAgentRecord[]): LiveAgentRecord[] {
-  const byKey = new Map<string, LiveAgentRecord>();
+  const byCanonicalKey = new Map<string, LiveAgentRecord>();
+  const keyBySessionId = new Map<string, string>();
+  const keyByTerminalId = new Map<string, string>();
+  const keyByPaneKey = new Map<string, string>();
+
+  const registerIndices = (key: string, rec: LiveAgentRecord) => {
+    if (rec.session_id) keyBySessionId.set(rec.session_id, key);
+    const paneSid = extractStructuredSessionIdFromPaneKey(rec.pane_key);
+    if (paneSid) keyBySessionId.set(paneSid, key);
+    if (rec.terminal_id) keyByTerminalId.set(rec.terminal_id, key);
+    if (rec.pane_key) keyByPaneKey.set(rec.pane_key, key);
+  };
+
   for (const raw of records) {
     if (!raw || !isValidLiveAgentState(raw.state)) continue;
-    const dedupKey = raw.session_id
-      ? `session:${raw.session_id}`
-      : raw.terminal_id
-        ? `terminal:${raw.terminal_id}`
-        : raw.key;
-    if (!dedupKey) continue;
     const candidate: LiveAgentRecord = {
-      key: raw.key || dedupKey,
+      key: raw.key || '',
       state: raw.state,
       state_started_at: validIsoString(raw.state_started_at),
       observed_at: validIsoString(raw.observed_at) ?? '',
@@ -229,36 +281,53 @@ function deduplicateLiveAgents(records: readonly LiveAgentRecord[]): LiveAgentRe
     }
     const cleanTitle = typeof raw.task_title === 'string' ? sanitizeDisplayText(raw.task_title) : null;
     if (cleanTitle) candidate.task_title = cleanTitle;
+    candidate.key = canonicalLiveKey(candidate);
+    if (!candidate.key) continue;
 
-    const existing = byKey.get(dedupKey);
-    if (!existing) {
-      byKey.set(dedupKey, candidate);
-      continue;
+    const matchedKeys = new Set<string>();
+    if (byCanonicalKey.has(candidate.key)) matchedKeys.add(candidate.key);
+    if (candidate.session_id) {
+      const hit = keyBySessionId.get(candidate.session_id);
+      if (hit && byCanonicalKey.has(hit)) matchedKeys.add(hit);
     }
-    const winner = isNewerLiveRecord(candidate, existing) ? candidate : existing;
-    const loser = winner === candidate ? existing : candidate;
-    const merged: LiveAgentRecord = {
-      key: winner.key,
-      state: winner.state,
-      state_started_at: winner.state_started_at ?? loser.state_started_at,
-      observed_at: winner.observed_at || loser.observed_at,
-      origin: winner.origin,
-    };
-    const sid = winner.session_id ?? loser.session_id;
-    const tid = winner.terminal_id ?? loser.terminal_id;
-    const pk = winner.pane_key ?? loser.pane_key;
-    const wid = winner.workspace_id ?? loser.workspace_id;
-    const seat = winner.seat ?? loser.seat;
-    const title = winner.task_title ?? loser.task_title;
-    if (sid) merged.session_id = sid;
-    if (tid) merged.terminal_id = tid;
-    if (pk) merged.pane_key = pk;
-    if (wid) merged.workspace_id = wid;
-    if (seat) merged.seat = seat;
-    if (title) merged.task_title = title;
-    byKey.set(dedupKey, merged);
+    const paneSid = extractStructuredSessionIdFromPaneKey(candidate.pane_key);
+    if (paneSid) {
+      const hit = keyBySessionId.get(paneSid);
+      if (hit && byCanonicalKey.has(hit)) matchedKeys.add(hit);
+    }
+    if (candidate.terminal_id) {
+      const hit = keyByTerminalId.get(candidate.terminal_id);
+      if (hit && byCanonicalKey.has(hit)) matchedKeys.add(hit);
+    }
+    if (candidate.pane_key) {
+      const hit = keyByPaneKey.get(candidate.pane_key);
+      if (hit && byCanonicalKey.has(hit)) matchedKeys.add(hit);
+    }
+
+    let merged = candidate;
+    if (matchedKeys.size > 0) {
+      for (const oldKey of matchedKeys) {
+        const existing = byCanonicalKey.get(oldKey);
+        if (existing) {
+          merged = mergeLiveAgentRecords(existing, merged);
+          byCanonicalKey.delete(oldKey);
+        }
+      }
+      // Clear stale secondary index pointers to deleted keys before re-indexing merged key.
+      for (const [sid, target] of keyBySessionId) {
+        if (matchedKeys.has(target)) keyBySessionId.set(sid, merged.key);
+      }
+      for (const [tid, target] of keyByTerminalId) {
+        if (matchedKeys.has(target)) keyByTerminalId.set(tid, merged.key);
+      }
+      for (const [pk, target] of keyByPaneKey) {
+        if (matchedKeys.has(target)) keyByPaneKey.set(pk, merged.key);
+      }
+    }
+    byCanonicalKey.set(merged.key, merged);
+    registerIndices(merged.key, merged);
   }
-  return [...byKey.values()];
+  return [...byCanonicalKey.values()];
 }
 
 function status(value: unknown): SeatState {
@@ -992,6 +1061,65 @@ export function project(
     return null;
   };
 
+  // Build bidirectional exact session <-> agy_conversation maps for active links at `at`.
+  const nativeConvBySessionId = new Map<string, Set<string>>();
+  const sessionIdsByNativeConv = new Map<string, Set<string>>();
+  const addLinkPair = (map: Map<string, Set<string>>, from: string, to: string) => {
+    let set = map.get(from);
+    if (!set) {
+      set = new Set<string>();
+      map.set(from, set);
+    }
+    set.add(to);
+  };
+  for (const l of links) {
+    if (
+      l.confidence !== 'exact' ||
+      l.relation !== 'binding' ||
+      !l.evidence_ref ||
+      l.valid_from > at ||
+      (l.valid_to && l.valid_to <= at)
+    ) {
+      continue;
+    }
+    if (l.from_type === 'session' && l.to_type === 'agy_conversation') {
+      addLinkPair(nativeConvBySessionId, l.from_id, l.to_id);
+      addLinkPair(sessionIdsByNativeConv, l.to_id, l.from_id);
+    } else if (l.from_type === 'agy_conversation' && l.to_type === 'session') {
+      addLinkPair(nativeConvBySessionId, l.to_id, l.from_id);
+      addLinkPair(sessionIdsByNativeConv, l.from_id, l.to_id);
+    }
+  }
+
+  const lookupLiveTaskTitle = (
+    sessionId: unknown,
+    paneKey: unknown,
+    terminalId: unknown,
+  ): string | null => {
+    const candidates: string[] = [];
+    const seen = new Set<string>();
+    const pushCandidate = (id: unknown) => {
+      if (typeof id !== 'string' || id.length === 0 || seen.has(id)) return;
+      seen.add(id);
+      candidates.push(id);
+    };
+    const paneSid = extractStructuredSessionIdFromPaneKey(paneKey);
+    pushCandidate(sessionId);
+    pushCandidate(paneSid);
+    if (typeof sessionId === 'string' && sessionId.length > 0) {
+      for (const convId of nativeConvBySessionId.get(sessionId) ?? []) pushCandidate(convId);
+      for (const linkedSid of sessionIdsByNativeConv.get(sessionId) ?? []) pushCandidate(linkedSid);
+    }
+    if (paneSid) {
+      for (const convId of nativeConvBySessionId.get(paneSid) ?? []) pushCandidate(convId);
+    }
+    for (const id of candidates) {
+      const hit = sanitizeDisplayText(recordGet(metadata?.liveTaskTitlesBySessionId, id));
+      if (hit !== null) return hit;
+    }
+    return sanitizeDisplayText(recordGet(metadata?.liveTaskTitlesByTerminalId, terminalId));
+  };
+
   const lookupTaskTitle = (
     event: EventRow,
     ent: Entities,
@@ -1016,9 +1144,7 @@ export function project(
       return { title: taskTitlesByDispatchId.get(ent.dispatch_id)!, fromLive: false };
     }
     if (allowLiveTitles && (event.source === 'orca_host' || event.type === 'session_observed')) {
-      const liveTitle =
-        sanitizeDisplayText(recordGet(metadata?.liveTaskTitlesBySessionId, ent.session_id)) ??
-        sanitizeDisplayText(recordGet(metadata?.liveTaskTitlesByTerminalId, payload.terminal_id));
+      const liveTitle = lookupLiveTaskTitle(ent.session_id, payload.pane_key, payload.terminal_id);
       if (liveTitle !== null) return { title: liveTitle, fromLive: true };
     }
     return { title: null, fromLive: false };
@@ -1039,8 +1165,8 @@ export function project(
   type Aggregate = {
     sessions: Map<string, SeatState>;
     needs: Set<string>;
-    botItemNeeds: Map<string, { at: string; title: string | null; summary: string | null }>;
-    nonHostBlocked: Map<string, { at: string; title: string | null; summary: string | null }>;
+    botItemNeeds: Map<string, { at: string; title: string | null; summary: string | null; sessionId: string | null }>;
+    botItemBlocked: Map<string, { at: string; title: string | null; summary: string | null; sessionId: string | null }>;
     externalWaiting: Map<string, { title: string | null; summary: string | null }>;
     states: Map<string, SeatState>;
     lastAt: string;
@@ -1107,7 +1233,14 @@ export function project(
     const ent = e.entity_json;
     const refs: { type: string; id: string }[] = [];
     if (ent.bot_id) refs.push({ type: 'bot', id: ent.bot_id });
-    if (ent.session_id) refs.push({ type: 'session', id: ent.session_id });
+    if (ent.session_id) {
+      refs.push({ type: 'session', id: ent.session_id });
+      refs.push({ type: 'agy_conversation', id: ent.session_id });
+    }
+    const eventPaneSid = extractStructuredSessionIdFromPaneKey(e.payload_redacted.pane_key);
+    if (eventPaneSid && eventPaneSid !== ent.session_id) {
+      refs.push({ type: 'session', id: eventPaneSid });
+    }
     if (ent.agy_seat) refs.push({ type: 'seat', id: ent.agy_seat });
     const resolution =
       e.confidence === 'exact'
@@ -1133,7 +1266,7 @@ export function project(
           sessions: new Map(),
           needs: new Set(),
           botItemNeeds: new Map(),
-          nonHostBlocked: new Map(),
+          botItemBlocked: new Map(),
           externalWaiting: new Map(),
           states: new Map(),
           lastAt: e.observed_at,
@@ -1161,27 +1294,8 @@ export function project(
       }
       if (e.type === 'needs_you' || state === 'waiting_human') {
         a.needs.add(item);
-        if (e.source !== 'orca_host') {
-          a.botItemNeeds.set(item, {
-            at: eventIso,
-            title: e.task_title ?? null,
-            summary: e.summary ?? null,
-          });
-        }
       } else if (state !== 'unknown') {
         a.needs.delete(item);
-        if (e.source !== 'orca_host') {
-          a.botItemNeeds.delete(item);
-        }
-      }
-      if (state === 'blocked' && e.source !== 'orca_host') {
-        a.nonHostBlocked.set(item, {
-          at: eventIso,
-          title: e.task_title ?? null,
-          summary: e.summary ?? null,
-        });
-      } else if (state !== 'unknown' && e.source !== 'orca_host') {
-        a.nonHostBlocked.delete(item);
       }
       const isExternalWaiting =
         e.source === 'bot_items' &&
@@ -1196,10 +1310,42 @@ export function project(
           summary: e.summary ?? null,
         });
         a.needs.delete(item);
-        a.botItemNeeds.delete(item);
-        a.nonHostBlocked.delete(item);
       } else if (state !== 'unknown') {
         a.externalWaiting.delete(item);
+      }
+      if (e.source === 'bot_items') {
+        const isBotItemNeedsYou =
+          e.type === 'needs_you' ||
+          state === 'waiting_human' ||
+          e.payload_redacted.item_status === 'needs_you' ||
+          e.payload_redacted.status === 'needs_you' ||
+          e.payload_redacted.to_status === 'needs_you';
+        const isBotItemBlocked =
+          state === 'blocked' ||
+          e.payload_redacted.item_status === 'blocked' ||
+          e.payload_redacted.status === 'blocked' ||
+          e.payload_redacted.to_status === 'blocked';
+        if (isBotItemNeedsYou) {
+          a.botItemNeeds.set(item, {
+            at: eventIso,
+            title: e.task_title ?? null,
+            summary: e.summary ?? null,
+            sessionId: ent.session_id ?? null,
+          });
+          a.botItemBlocked.delete(item);
+        } else if (state !== 'unknown' || isExternalWaiting) {
+          a.botItemNeeds.delete(item);
+        }
+        if (isBotItemBlocked) {
+          a.botItemBlocked.set(item, {
+            at: eventIso,
+            title: e.task_title ?? null,
+            summary: e.summary ?? null,
+            sessionId: ent.session_id ?? null,
+          });
+        } else if (state !== 'unknown' || isExternalWaiting) {
+          a.botItemBlocked.delete(item);
+        }
       }
       if (
         (e.event_kind === 'completed' ||
@@ -1352,6 +1498,10 @@ export function project(
       metadata!.liveAgents!.every(r => r.origin === 'host_event')
         ? 'host_event'
         : 'live_agents'));
+  const hasGlobalLiveCoverage =
+    liveTruthAvailable &&
+    liveTruthSource === 'live_agents' &&
+    metadata?.liveTruthGlobalCoverage !== false;
 
   const liveRecordsBySeat = new Map<SeatId, LiveAgentRecord[]>();
   if (liveTruthAvailable && hasLiveAgentsArray) {
@@ -1359,8 +1509,17 @@ export function project(
     for (const rec of dedupedLive) {
       let resolvedSeat: SeatId | null = null;
       let conflict = false;
+      const refs: { type: string; id: string }[] = [];
       if (rec.session_id) {
-        const res = seatResolver.resolve([{ type: 'session', id: rec.session_id }], false);
+        refs.push({ type: 'session', id: rec.session_id });
+        refs.push({ type: 'agy_conversation', id: rec.session_id });
+      }
+      const paneSid = extractStructuredSessionIdFromPaneKey(rec.pane_key);
+      if (paneSid && paneSid !== rec.session_id) {
+        refs.push({ type: 'session', id: paneSid });
+      }
+      if (refs.length > 0) {
+        const res = seatResolver.resolve(refs, false);
         if (res.seat) {
           resolvedSeat = res.seat;
         } else if (res.reason === '绑定冲突') {
@@ -1403,7 +1562,7 @@ export function project(
     const a = assigned.get(seat.id);
     const seatLiveRecords = liveRecordsBySeat.get(seat.id) ?? [];
     const seatHasLiveTruth =
-      liveTruthAvailable && (liveTruthSource === 'live_agents' || seatLiveRecords.length > 0);
+      liveTruthAvailable && (hasGlobalLiveCoverage || seatLiveRecords.length > 0);
 
     if (a) {
       const tokens = [...latestUsage.values()].filter(u => u.seat === seat.id);
@@ -1438,26 +1597,63 @@ export function project(
       const pickLiveTitle = (recs: readonly LiveAgentRecord[]): string | null => {
         for (const rec of recs) {
           if (rec.task_title) return rec.task_title;
-          const bySession = sanitizeDisplayText(
-            recordGet(metadata?.liveTaskTitlesBySessionId, rec.session_id),
-          );
-          if (bySession) return bySession;
-          const byTerminal = sanitizeDisplayText(
-            recordGet(metadata?.liveTaskTitlesByTerminalId, rec.terminal_id),
-          );
-          if (byTerminal) return byTerminal;
+          const byLookup = lookupLiveTaskTitle(rec.session_id, rec.pane_key, rec.terminal_id);
+          if (byLookup) return byLookup;
         }
         return null;
       };
 
-      const botItemNeedsCount = a?.botItemNeeds.size ?? 0;
-      const nonHostBlockedCount = a?.nonHostBlocked.size ?? 0;
+      const recordNeedKey = (rec: LiveAgentRecord): string => {
+        const paneSid = extractStructuredSessionIdFromPaneKey(rec.pane_key);
+        const effSid = rec.session_id ?? paneSid;
+        return effSid ? `session:${effSid}` : rec.key;
+      };
+
+      const liveResolvedNonWaitingSessionIds = new Set<string>();
+      for (const rec of [...workingRecs, ...doneRecs]) {
+        if (rec.session_id) liveResolvedNonWaitingSessionIds.add(rec.session_id);
+        const paneSid = extractStructuredSessionIdFromPaneKey(rec.pane_key);
+        if (paneSid) liveResolvedNonWaitingSessionIds.add(paneSid);
+      }
+
+      const activeBotItemNeeds: [
+        string,
+        { at: string; title: string | null; summary: string | null; sessionId: string | null },
+      ][] = [];
+      if (a) {
+        for (const [itemKey, entry] of a.botItemNeeds) {
+          if (entry.sessionId && liveResolvedNonWaitingSessionIds.has(entry.sessionId)) continue;
+          activeBotItemNeeds.push([itemKey, entry]);
+        }
+      }
+      const activeBotItemBlocked: [
+        string,
+        { at: string; title: string | null; summary: string | null; sessionId: string | null },
+      ][] = [];
+      if (a) {
+        for (const [itemKey, entry] of a.botItemBlocked) {
+          if (entry.sessionId && liveResolvedNonWaitingSessionIds.has(entry.sessionId)) continue;
+          activeBotItemBlocked.push([itemKey, entry]);
+        }
+      }
+
+      const waitingNeedKeys = new Set<string>();
+      for (const rec of waitingRecs) waitingNeedKeys.add(recordNeedKey(rec));
+      for (const [itemKey, entry] of activeBotItemNeeds) {
+        if (entry.sessionId && waitingNeedKeys.has(`session:${entry.sessionId}`)) continue;
+        waitingNeedKeys.add(`bot_item:${itemKey}`);
+      }
+      const workingNeedKeys = new Set<string>(waitingNeedKeys);
+      for (const rec of blockedRecs) workingNeedKeys.add(recordNeedKey(rec));
+
+      const botItemNeedsCount = activeBotItemNeeds.length;
+      const botItemBlockedCount = activeBotItemBlocked.length;
       const states = a ? [...a.states.values()] : [];
 
       if (workingRecs.length > 0) {
         // Bucket 1: live working overrides stale waiting/done/handoff/suspected_stall.
         seat.state = 'working';
-        seat.needs_you = botItemNeedsCount + waitingRecs.length + blockedRecs.length;
+        seat.needs_you = workingNeedKeys.size;
         stateStartedAt =
           earliestValidIso(workingRecs.map(r => r.state_started_at)) ??
           earliestValidIso(workingRecs.map(r => r.observed_at));
@@ -1468,7 +1664,11 @@ export function project(
             summary = null;
             summaryKind = null;
           }
-        } else if (summaryKind === 'completed') {
+        } else if (
+          summaryKind === 'completed' ||
+          summaryKind === 'handoff' ||
+          summaryKind === 'decision'
+        ) {
           summary = null;
           summaryKind = null;
         }
@@ -1476,18 +1676,18 @@ export function project(
         waitingRecs.length > 0 ||
         botItemNeedsCount > 0 ||
         blockedRecs.length > 0 ||
-        nonHostBlockedCount > 0
+        botItemBlockedCount > 0
       ) {
         // Bucket 2: waiting_human / blocked when not live working.
         if (waitingRecs.length > 0 || botItemNeedsCount > 0) {
           seat.state = 'waiting_human';
-          seat.needs_you = botItemNeedsCount + waitingRecs.length;
+          seat.needs_you = waitingNeedKeys.size;
           stateStartedAt =
             earliestValidIso(waitingRecs.map(r => r.state_started_at)) ??
-            earliestValidIso([...(a?.botItemNeeds.values() ?? [])].map(x => x.at)) ??
+            earliestValidIso(activeBotItemNeeds.map(([, x]) => x.at)) ??
             earliestValidIso(waitingRecs.map(r => r.observed_at));
-          if (botItemNeedsCount > 0 && a) {
-            const needEntry = [...a.botItemNeeds.values()].at(-1);
+          if (botItemNeedsCount > 0) {
+            const needEntry = activeBotItemNeeds.at(-1)?.[1];
             if (needEntry && (summary === null || summaryKind === 'completed')) {
               if (needEntry.title) taskTitle = needEntry.title;
               if (needEntry.summary) {
@@ -1507,13 +1707,15 @@ export function project(
           }
         } else {
           seat.state = 'blocked';
-          seat.needs_you = blockedRecs.length;
+          const blockedNeedKeys = new Set<string>();
+          for (const rec of blockedRecs) blockedNeedKeys.add(recordNeedKey(rec));
+          seat.needs_you = blockedNeedKeys.size;
           stateStartedAt =
             earliestValidIso(blockedRecs.map(r => r.state_started_at)) ??
-            earliestValidIso([...(a?.nonHostBlocked.values() ?? [])].map(x => x.at)) ??
+            earliestValidIso(activeBotItemBlocked.map(([, x]) => x.at)) ??
             earliestValidIso(blockedRecs.map(r => r.observed_at));
-          if (nonHostBlockedCount > 0 && a) {
-            const blockEntry = [...a.nonHostBlocked.values()].at(-1);
+          if (botItemBlockedCount > 0) {
+            const blockEntry = activeBotItemBlocked.at(-1)?.[1];
             if (blockEntry && (summary === null || summaryKind === 'completed')) {
               if (blockEntry.title) taskTitle = blockEntry.title;
               if (blockEntry.summary) {
@@ -1650,7 +1852,7 @@ export function project(
     ) {
       for (const [sid, st] of a.sessions) {
         if (st !== 'working' && st !== 'waiting_human' && st !== 'blocked') continue;
-        const fallbackLive = sanitizeDisplayText(recordGet(metadata?.liveTaskTitlesBySessionId, sid));
+        const fallbackLive = lookupLiveTaskTitle(sid, null, null);
         if (fallbackLive !== null) {
           a.latestTaskTitle = fallbackLive;
           if (a.latestSummaryKind === 'completed') {

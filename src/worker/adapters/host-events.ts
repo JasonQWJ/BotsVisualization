@@ -1,7 +1,11 @@
 import { createHash } from 'node:crypto';
 import type { EventRow, JsonValue, SeatId, SourceHealth } from '../../protocol';
 import { sanitizeDisplayText } from '../domain/display';
-import type { LiveAgentRecord, LiveAgentState } from '../domain/projection';
+import {
+  extractStructuredSessionIdFromPaneKey,
+  type LiveAgentRecord,
+  type LiveAgentState,
+} from '../domain/projection';
 import type { Activity } from '../scheduler';
 import type { EventStore } from '../store/event-store';
 
@@ -206,6 +210,8 @@ export function extractLiveAgentFromHostEvent(
   const sessionId = safeText(payload.sessionId);
   const terminalId = safeText(payload.terminalId);
   const paneKey = safeText(payload.paneKey);
+  const structuredPaneSessionId = extractStructuredSessionIdFromPaneKey(paneKey);
+  const effectiveSessionId = sessionId ?? structuredPaneSessionId;
 
   const rawWorkspaceIds: string[] = [];
   for (const candidate of [payload.workspaceListId, payload.workspaceId]) {
@@ -261,8 +267,8 @@ export function extractLiveAgentFromHostEvent(
 
   const taskTitle = sanitizeDisplayText(payload.title);
   const stableWorkspace = safeText(payload.workspaceId) ?? '';
-  const key = sessionId
-    ? `session:${sessionId}`
+  const key = effectiveSessionId
+    ? `session:${effectiveSessionId}`
     : terminalId
       ? `terminal:${terminalId}`
       : paneKey
@@ -276,7 +282,7 @@ export function extractLiveAgentFromHostEvent(
     observed_at: observedAt,
     origin: 'host_event',
   };
-  if (sessionId) record.session_id = sessionId;
+  if (effectiveSessionId) record.session_id = effectiveSessionId;
   if (terminalId) record.terminal_id = terminalId;
   if (paneKey) record.pane_key = paneKey;
   if (safeWorkspaceId) record.workspace_id = safeWorkspaceId;

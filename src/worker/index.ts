@@ -46,6 +46,7 @@ import {
 import { profileSignature, safeIdentifier, type Cursor } from './adapters/paged-sqlite';
 import { RecoveryGate } from './adapters/recovery-gate';
 import {
+  extractStructuredSessionIdFromPaneKey,
   project,
   type LiveAgentRecord,
   type LiveAgentState,
@@ -135,9 +136,11 @@ let hostMetadataCache: HostMetadataSnapshot = {};
 let workspaceToProjectIdCache = new Map<string, string>();
 let rawWorkspaceSeatCache = new Map<string, SeatId>();
 let workspaceSeatsByWorkspaceIdCache: Record<string, SeatId> = {};
-let polledLiveAgentsCache: LiveAgentRecord[] = [];
-let hasLiveAgentsPoll = false;
+let polledAgentsByWorkspace = new Map<string, LiveAgentRecord[]>();
+let hasAnyLiveAgentsPoll = false;
+let hasFullLiveCoverage = false;
 let liveHostOverlay = new Map<string, LiveAgentRecord>();
+let liveHostOverlayMeta = new Map<string, { rawWorkspaceIds: string[] }>();
 let recentHostWorkspaceIds = new Set<string>();
 let liveRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 let liveRefreshInFlight = false;
@@ -145,7 +148,12 @@ let liveRefreshQueued = false;
 let lastUiHeartbeatAt = 0;
 let hostBaseMetadataFields: Omit<
   HostMetadataSnapshot,
-  'capturedAt' | 'liveAgents' | 'liveTruthAvailable' | 'liveTruthSource' | 'workspaceSeatsByWorkspaceId'
+  | 'capturedAt'
+  | 'liveAgents'
+  | 'liveTruthAvailable'
+  | 'liveTruthSource'
+  | 'liveTruthGlobalCoverage'
+  | 'workspaceSeatsByWorkspaceId'
 > = {};
 let botItemProjectsCache: Record<string, { projectId: string; projectName?: string }> = {};
 let lastBotItemProjectsSig = '';
@@ -217,7 +225,12 @@ function collectEventEntityKeys(events: readonly EventRow[]): Set<string> {
     if (ent.item_id) keys.add(`item:${ent.item_id}`);
     if (ent.dispatch_id) keys.add(`dispatch:${ent.dispatch_id}`);
     if (ent.bot_id) keys.add(`bot:${ent.bot_id}`);
-    if (ent.session_id) keys.add(`session:${ent.session_id}`);
+    if (ent.session_id) {
+      keys.add(`session:${ent.session_id}`);
+      keys.add(`agy_conversation:${ent.session_id}`);
+    }
+    const paneSid = extractStructuredSessionIdFromPaneKey(e.payload_redacted?.pane_key);
+    if (paneSid) keys.add(`session:${paneSid}`);
     if (ent.agy_seat) keys.add(`seat:${ent.agy_seat}`);
   }
   return keys;
@@ -320,12 +333,23 @@ function scoreAndBudgetLinks(
   edges: readonly GraphEdge[],
   seats: readonly SeatView[],
   budgetBytes: number,
+  liveAgents?: readonly LiveAgentRecord[],
 ): LinkRow[] {
   if (allLinks.length === 0 || budgetBytes <= 0) return [];
 
   const keptEventIds = new Set<string>();
   for (const e of keptEvents) keptEventIds.add(e.event_id);
   const keptEntityKeys = collectEventEntityKeys(keptEvents);
+  if (liveAgents) {
+    for (const rec of liveAgents) {
+      if (rec.session_id) {
+        keptEntityKeys.add(`session:${rec.session_id}`);
+        keptEntityKeys.add(`agy_conversation:${rec.session_id}`);
+      }
+      const paneSid = extractStructuredSessionIdFromPaneKey(rec.pane_key);
+      if (paneSid) keptEntityKeys.add(`session:${paneSid}`);
+    }
+  }
   const activeSeats = new Set<string>();
   for (const s of seats) {
     if (s.state !== 'unknown') activeSeats.add(`seat:${s.id}`);
@@ -390,10 +414,7 @@ function scoreAndBudgetLinks(
     const toSeat = link.to_type === 'seat';
     const isDiagnosticAgyBinding =
       link.relation === 'binding' &&
-      (link.to_type === 'agy_hash_dir' ||
-        link.to_type === 'agy_conversation' ||
-        link.from_type === 'agy_hash_dir' ||
-        link.from_type === 'agy_conversation');
+      (link.to_type === 'agy_hash_dir' || link.from_type === 'agy_hash_dir');
     const isSeatChainBinding =
       link.confidence === 'exact' &&
       link.relation === 'binding' &&
@@ -401,7 +422,9 @@ function scoreAndBudgetLinks(
       (fromSeat ||
         toSeat ||
         (link.from_type === 'bot' && link.to_type === 'session') ||
-        (link.from_type === 'session' && link.to_type === 'bot'));
+        (link.from_type === 'session' && link.to_type === 'bot') ||
+        (link.from_type === 'session' && link.to_type === 'agy_conversation') ||
+        (link.from_type === 'agy_conversation' && link.to_type === 'session'));
     const isActiveRelation =
       link.confidence === 'exact' &&
       (link.relation === 'message' || link.relation === 'dependency') &&
@@ -577,6 +600,7 @@ function fitSnapshotEvents(
   initialHasMore: boolean,
   resetRequired: boolean,
   fallbackTailSeq: number | null,
+  liveAgents?: readonly LiveAgentRecord[],
 ): Snapshot {
   const encodeNextCursor = (events: EventRow[]): string | null => {
     if (resetRequired) return null;
@@ -727,7 +751,14 @@ function fitSnapshotEvents(
       ? 0
       : Math.min(unlinkedFullBytes, Math.floor(remAfterEvents * 0.1), MAX_UNLINKED_BUDGET_BYTES);
   const linksBudget = Math.max(0, remAfterEvents - unlinkedReserve);
-  const keptLinks = scoreAndBudgetLinks(allLinks, keptEvents, skeleton.edges, skeleton.seats, linksBudget);
+  const keptLinks = scoreAndBudgetLinks(
+    allLinks,
+    keptEvents,
+    skeleton.edges,
+    skeleton.seats,
+    linksBudget,
+    liveAgents,
+  );
   const afterLinksBytes = Buffer.byteLength(
     JSON.stringify({ ...skeleton, events: keptEvents, links: keptLinks }),
     'utf8',
@@ -847,6 +878,7 @@ export function buildSnapshot(
       page.hasMore,
       page.resetRequired,
       fallbackSeq,
+      effectiveMetadata?.liveAgents,
     );
   }
 
@@ -873,6 +905,7 @@ export function buildSnapshot(
     truncatedByRecentCap,
     false,
     tailSeq,
+    effectiveMetadata?.liveAgents,
   );
 }
 
@@ -973,9 +1006,11 @@ function clearHostMetadataCache() {
   workspaceToProjectIdCache = new Map<string, string>();
   rawWorkspaceSeatCache = new Map<string, SeatId>();
   workspaceSeatsByWorkspaceIdCache = {};
-  polledLiveAgentsCache = [];
-  hasLiveAgentsPoll = false;
+  polledAgentsByWorkspace = new Map<string, LiveAgentRecord[]>();
+  hasAnyLiveAgentsPoll = false;
+  hasFullLiveCoverage = false;
   liveHostOverlay = new Map<string, LiveAgentRecord>();
+  liveHostOverlayMeta = new Map<string, { rawWorkspaceIds: string[] }>();
   recentHostWorkspaceIds = new Set<string>();
   botItemProjectsCache = {};
   lastBotItemProjectsSig = '';
@@ -1039,6 +1074,7 @@ function hostMetadataSignature(meta: HostMetadataSnapshot): string {
     meta.ignoredWorkspaceIds ?? [],
     meta.liveTruthAvailable === true,
     meta.liveTruthSource ?? null,
+    meta.liveTruthGlobalCoverage === true,
     sortedEntries(meta.workspaceSeatsByWorkspaceId),
     canonicalLiveAgentEntries(meta.liveAgents),
   ]);
@@ -1143,17 +1179,35 @@ function extractBotHomeDirName(rawPath: unknown): string | null {
   return null;
 }
 
+const LIVE_STATE_RANK: Readonly<Record<LiveAgentState, number>> = {
+  working: 4,
+  waiting: 3,
+  blocked: 2,
+  done: 1,
+};
+
+function canonicalLiveKey(record: LiveAgentRecord): string {
+  const paneSid = extractStructuredSessionIdFromPaneKey(record.pane_key);
+  const effSid = record.session_id ?? paneSid;
+  if (effSid) return `session:${effSid}`;
+  if (record.terminal_id) return `terminal:${record.terminal_id}`;
+  if (record.pane_key) return `pane:${record.pane_key}`;
+  return record.key;
+}
+
+function isNewerMergedLiveRecord(candidate: LiveAgentRecord, existing: LiveAgentRecord): boolean {
+  const candObs = Date.parse(candidate.observed_at) || 0;
+  const existObs = Date.parse(existing.observed_at) || 0;
+  if (candObs !== existObs) return candObs > existObs;
+  if (candidate.origin !== existing.origin) return candidate.origin === 'host_event';
+  const candStart = Date.parse(candidate.state_started_at ?? '') || 0;
+  const existStart = Date.parse(existing.state_started_at ?? '') || 0;
+  if (candStart !== existStart) return candStart > existStart;
+  return LIVE_STATE_RANK[candidate.state] > LIVE_STATE_RANK[existing.state];
+}
+
 function mergeLiveRecord(existing: LiveAgentRecord, incoming: LiveAgentRecord): LiveAgentRecord {
-  const exObs = Date.parse(existing.observed_at) || 0;
-  const inObs = Date.parse(incoming.observed_at) || 0;
-  const winner =
-    inObs > exObs
-      ? incoming
-      : inObs < exObs
-        ? existing
-        : incoming.origin === 'host_event' && existing.origin !== 'host_event'
-          ? incoming
-          : existing;
+  const winner = isNewerMergedLiveRecord(incoming, existing) ? incoming : existing;
   const loser = winner === incoming ? existing : incoming;
   const merged: LiveAgentRecord = {
     key: winner.key,
@@ -1174,34 +1228,45 @@ function mergeLiveRecord(existing: LiveAgentRecord, incoming: LiveAgentRecord): 
   if (wid) merged.workspace_id = wid;
   if (seat) merged.seat = seat;
   if (title) merged.task_title = title;
+  merged.key = canonicalLiveKey(merged);
   return merged;
 }
 
-function findMatchingLiveRecordKey(
+function findMatchingLiveRecordKeys(
   map: ReadonlyMap<string, LiveAgentRecord>,
   record: LiveAgentRecord,
-): string | null {
-  if (map.has(record.key)) return record.key;
+): string[] {
+  const matches = new Set<string>();
+  const recPaneSid = extractStructuredSessionIdFromPaneKey(record.pane_key);
+  const recEffSid = record.session_id ?? recPaneSid;
+  const recCanon = canonicalLiveKey(record);
+  if (map.has(record.key)) matches.add(record.key);
+  if (map.has(recCanon)) matches.add(recCanon);
   for (const [k, existing] of map) {
-    if (record.session_id && existing.session_id === record.session_id) return k;
-    if (record.terminal_id && existing.terminal_id === record.terminal_id) return k;
-    if (record.pane_key && existing.pane_key === record.pane_key) return k;
+    const exPaneSid = extractStructuredSessionIdFromPaneKey(existing.pane_key);
+    const exEffSid = existing.session_id ?? exPaneSid;
+    if (recEffSid && exEffSid === recEffSid) matches.add(k);
+    if (record.session_id && exPaneSid === record.session_id) matches.add(k);
+    if (recPaneSid && existing.session_id === recPaneSid) matches.add(k);
+    if (record.terminal_id && existing.terminal_id === record.terminal_id) matches.add(k);
+    if (record.pane_key && existing.pane_key === record.pane_key) matches.add(k);
   }
-  return null;
+  return [...matches];
 }
 
-function upsertLiveRecord(map: Map<string, LiveAgentRecord>, record: LiveAgentRecord): void {
-  const matchKey = findMatchingLiveRecordKey(map, record);
-  if (matchKey !== null) {
-    const existing = map.get(matchKey)!;
-    const merged = mergeLiveRecord(existing, record);
-    if (matchKey !== merged.key) {
-      map.delete(matchKey);
+function upsertLiveRecord(map: Map<string, LiveAgentRecord>, record: LiveAgentRecord): LiveAgentRecord {
+  const normalized: LiveAgentRecord = { ...record, key: canonicalLiveKey(record) };
+  const matchKeys = findMatchingLiveRecordKeys(map, normalized);
+  let merged = normalized;
+  for (const k of matchKeys) {
+    const existing = map.get(k);
+    if (existing) {
+      merged = mergeLiveRecord(existing, merged);
+      map.delete(k);
     }
-    map.set(merged.key, merged);
-    return;
   }
-  map.set(record.key, record);
+  map.set(merged.key, merged);
+  return merged;
 }
 
 function trackRecentHostWorkspace(rawWsId: string): void {
@@ -1214,20 +1279,32 @@ function trackRecentHostWorkspace(rawWsId: string): void {
   recentHostWorkspaceIds.add(rawWsId);
 }
 
-function upsertLiveHostOverlay(record: LiveAgentRecord): void {
-  const matchKey = findMatchingLiveRecordKey(liveHostOverlay, record);
-  if (matchKey !== null) {
-    const existing = liveHostOverlay.get(matchKey)!;
-    const merged = mergeLiveRecord(existing, record);
-    liveHostOverlay.delete(matchKey);
-    liveHostOverlay.set(merged.key, merged);
-    return;
+function upsertLiveHostOverlay(record: LiveAgentRecord, rawWorkspaceIds: readonly string[] = []): void {
+  const normalized: LiveAgentRecord = { ...record, key: canonicalLiveKey(record) };
+  const matchKeys = findMatchingLiveRecordKeys(liveHostOverlay, normalized);
+  let merged = normalized;
+  const mergedWsIds = new Set<string>(rawWorkspaceIds);
+  for (const k of matchKeys) {
+    const existing = liveHostOverlay.get(k);
+    if (existing) {
+      merged = mergeLiveRecord(existing, merged);
+      liveHostOverlay.delete(k);
+    }
+    const meta = liveHostOverlayMeta.get(k);
+    if (meta) {
+      for (const wsId of meta.rawWorkspaceIds) mergedWsIds.add(wsId);
+      liveHostOverlayMeta.delete(k);
+    }
   }
   if (liveHostOverlay.size >= MAX_LIVE_HOST_OVERLAY) {
     const oldest = liveHostOverlay.keys().next().value;
-    if (oldest !== undefined) liveHostOverlay.delete(oldest);
+    if (oldest !== undefined) {
+      liveHostOverlay.delete(oldest);
+      liveHostOverlayMeta.delete(oldest);
+    }
   }
-  liveHostOverlay.set(record.key, record);
+  liveHostOverlay.set(merged.key, merged);
+  liveHostOverlayMeta.set(merged.key, { rawWorkspaceIds: [...mergedWsIds] });
 }
 
 function ingestAgentsListResponse(
@@ -1239,23 +1316,38 @@ function ingestAgentsListResponse(
     polledAgentsMap: Map<string, LiveAgentRecord>;
     liveTaskTitlesBySessionId: Record<string, string>;
     liveTaskTitlesByTerminalId: Record<string, string>;
+    matchedSessionIds?: Set<string>;
+    matchedTerminalIds?: Set<string>;
+    matchedPaneKeys?: Set<string>;
   },
 ): void {
   if (!isPlainObject(raw) || !Array.isArray(raw.agents)) return;
   const rawWsId = context.workspaceId;
   const safeWsId = rawWsId ? safeText(rawWsId) : null;
   const wsSeat = rawWsId ? (context.rawWorkspaceSeatMap.get(rawWsId) ?? null) : null;
+  let idx = 0;
   for (const agent of raw.agents) {
+    const agentIdx = idx++;
     if (!isPlainObject(agent)) continue;
     const taskObj = isPlainObject(agent.task) ? agent.task : null;
     const liveTitle =
       sanitizeDisplayText(taskObj?.title) ?? sanitizeDisplayText(agent.title);
     const sessionId = safeText(agent.sessionId);
     const terminalId = safeText(agent.terminalId);
+    const paneKey = safeText(agent.paneKey);
+    const structuredPaneSessionId = extractStructuredSessionIdFromPaneKey(paneKey);
+    const effectiveSessionId = sessionId ?? structuredPaneSessionId;
     if (liveTitle) {
       if (sessionId) context.liveTaskTitlesBySessionId[sessionId] = liveTitle;
+      if (structuredPaneSessionId && structuredPaneSessionId !== sessionId) {
+        context.liveTaskTitlesBySessionId[structuredPaneSessionId] = liveTitle;
+      }
       if (terminalId) context.liveTaskTitlesByTerminalId[terminalId] = liveTitle;
     }
+    if (sessionId) context.matchedSessionIds?.add(sessionId);
+    if (structuredPaneSessionId) context.matchedSessionIds?.add(structuredPaneSessionId);
+    if (terminalId) context.matchedTerminalIds?.add(terminalId);
+    if (paneKey) context.matchedPaneKeys?.add(paneKey);
     const rawState = typeof agent.state === 'string' ? agent.state : '';
     if (!LIVE_AGENT_STATE_SET.has(rawState)) continue;
     const state = rawState as LiveAgentState;
@@ -1267,11 +1359,13 @@ function ingestAgentsListResponse(
       rawStarted <= MAX_SAFE_EPOCH_MS
         ? new Date(rawStarted).toISOString()
         : null;
-    const key = sessionId
-      ? `session:${sessionId}`
+    const key = effectiveSessionId
+      ? `session:${effectiveSessionId}`
       : terminalId
         ? `terminal:${terminalId}`
-        : `ws:${safeWsId ?? 'focused'}:${state}:${stateStartedAt ?? ''}`;
+        : paneKey
+          ? `pane:${paneKey}`
+          : `ws:${safeWsId ?? 'focused'}:idx:${agentIdx}`;
     const record: LiveAgentRecord = {
       key,
       state,
@@ -1279,8 +1373,9 @@ function ingestAgentsListResponse(
       observed_at: context.observedAt,
       origin: 'live_agents',
     };
-    if (sessionId) record.session_id = sessionId;
+    if (effectiveSessionId) record.session_id = effectiveSessionId;
     if (terminalId) record.terminal_id = terminalId;
+    if (paneKey) record.pane_key = paneKey;
     if (safeWsId) record.workspace_id = safeWsId;
     if (wsSeat) record.seat = wsSeat;
     if (liveTitle) record.task_title = liveTitle;
@@ -1290,8 +1385,10 @@ function ingestAgentsListResponse(
 
 function composeHostMetadata(): { meta: HostMetadataSnapshot; changed: boolean } {
   const mergedLiveMap = new Map<string, LiveAgentRecord>();
-  for (const polled of polledLiveAgentsCache) {
-    upsertLiveRecord(mergedLiveMap, polled);
+  for (const records of polledAgentsByWorkspace.values()) {
+    for (const polled of records) {
+      upsertLiveRecord(mergedLiveMap, polled);
+    }
   }
   for (const overlay of liveHostOverlay.values()) {
     upsertLiveRecord(mergedLiveMap, overlay);
@@ -1307,6 +1404,8 @@ function composeHostMetadata(): { meta: HostMetadataSnapshot; changed: boolean }
   for (const rec of mergedLiveAgents) {
     if (!rec.task_title) continue;
     if (rec.session_id) liveTitlesBySession[rec.session_id] = rec.task_title;
+    const paneSid = extractStructuredSessionIdFromPaneKey(rec.pane_key);
+    if (paneSid) liveTitlesBySession[paneSid] = rec.task_title;
     if (rec.terminal_id) liveTitlesByTerminal[rec.terminal_id] = rec.task_title;
   }
 
@@ -1332,11 +1431,16 @@ function composeHostMetadata(): { meta: HostMetadataSnapshot; changed: boolean }
   if (Object.keys(workspaceSeatsByWorkspaceIdCache).length > 0) {
     nextMeta.workspaceSeatsByWorkspaceId = workspaceSeatsByWorkspaceIdCache;
   }
-  const liveTruthAvailable = hasLiveAgentsPoll || liveHostOverlay.size > 0;
+  const liveTruthAvailable = hasAnyLiveAgentsPoll || liveHostOverlay.size > 0;
   if (liveTruthAvailable) {
     nextMeta.liveTruthAvailable = true;
-    const liveTruthSource: LiveTruthOrigin = hasLiveAgentsPoll ? 'live_agents' : 'host_event';
+    const liveTruthSource: LiveTruthOrigin = hasFullLiveCoverage
+      ? 'live_agents'
+      : liveHostOverlay.size > 0
+        ? 'host_event'
+        : 'live_agents';
     nextMeta.liveTruthSource = liveTruthSource;
+    nextMeta.liveTruthGlobalCoverage = hasFullLiveCoverage;
     nextMeta.liveAgents = mergedLiveAgents;
   }
 
@@ -1526,6 +1630,10 @@ async function refreshHostMetadata(orca: Host, force = false): Promise<boolean> 
     }
   }
 
+  let workspaceListSucceeded = false;
+  let workspaceListTruncated = false;
+  let droppedWorkspaceCount = 0;
+
   if (hasWorkspaceList) {
     if (stopping) return false;
     try {
@@ -1543,6 +1651,8 @@ async function refreshHostMetadata(orca: Host, force = false): Promise<boolean> 
       }
       if (stopping) return false;
       if (isPlainObject(raw) && Array.isArray(raw.workspaces)) {
+        workspaceListSucceeded = true;
+        workspaceListTruncated = raw.truncated === true;
         const seenWorkspaceIds = new Set<string>();
         const botHomeWorkspaceIdsList: string[] = [];
         const activeWorkspaceEntries: { id: string; lastActivityAt: number }[] = [];
@@ -1624,12 +1734,22 @@ async function refreshHostMetadata(orca: Host, force = false): Promise<boolean> 
         };
         for (const id of botHomeWorkspaceIdsList) pushUnique(id, HARD_MAX_AGENT_WORKSPACES);
         for (const entry of activeWorkspaceEntries) pushUnique(entry.id, HARD_MAX_AGENT_WORKSPACES);
-        for (const id of recentHostWorkspaceIds) pushUnique(id, HARD_MAX_AGENT_WORKSPACES);
         for (const entry of otherWorkspaceEntries) pushUnique(entry.id, MAX_AGENT_WORKSPACES);
+        let includedFromList = 0;
+        for (const id of workspaceIds) {
+          if (seenWorkspaceIds.has(id)) includedFromList++;
+        }
+        droppedWorkspaceCount = Math.max(0, seenWorkspaceIds.size - includedFromList);
       }
     } catch {
       if (stopping) return false;
     }
+  }
+
+  // Always include recently observed host workspaces even if workspace.list is absent or fails.
+  for (const id of recentHostWorkspaceIds) {
+    if (workspaceIds.length >= HARD_MAX_AGENT_WORKSPACES) break;
+    if (!workspaceIds.includes(id)) workspaceIds.push(id);
   }
 
   crossMapProfileProjectNames(
@@ -1654,8 +1774,15 @@ async function refreshHostMetadata(orca: Host, force = false): Promise<boolean> 
   for (const pid of botHomeProjectIds) delete projectNamesById[pid];
   for (const wid of botHomeWorkspaceIds) delete projectNamesByWorkspaceId[wid];
 
-  let agentsListSucceeded = false;
-  const polledAgentsMap = new Map<string, LiveAgentRecord>();
+  const supportsWorkspaceAgents =
+    orca.api.major > 1 || (orca.api.major === 1 && orca.api.minor >= 10);
+  let focusedPollSucceeded = false;
+  const succeededWorkspaceIds = new Set<string>();
+  const failedWorkspaceIds = new Set<string>();
+  const freshByWorkspace = new Map<string, LiveAgentRecord[]>();
+  const freshMatchedSessionIds = new Set<string>();
+  const freshMatchedTerminalIds = new Set<string>();
+  const freshMatchedPaneKeys = new Set<string>();
   const pollStartedAt = now();
 
   if (hasAgentsList) {
@@ -1663,21 +1790,24 @@ async function refreshHostMetadata(orca: Host, force = false): Promise<boolean> 
     try {
       const raw = await orca.host.call('agents.list', toStrictJsonValue({}));
       if (stopping) return false;
-      agentsListSucceeded = true;
+      focusedPollSucceeded = true;
+      const focusedMap = new Map<string, LiveAgentRecord>();
       ingestAgentsListResponse(raw, {
         workspaceId: null,
         observedAt: pollStartedAt,
         rawWorkspaceSeatMap: nextRawWsSeatMap,
-        polledAgentsMap,
+        polledAgentsMap: focusedMap,
         liveTaskTitlesBySessionId,
         liveTaskTitlesByTerminalId,
+        matchedSessionIds: freshMatchedSessionIds,
+        matchedTerminalIds: freshMatchedTerminalIds,
+        matchedPaneKeys: freshMatchedPaneKeys,
       });
+      freshByWorkspace.set('__focused__', [...focusedMap.values()]);
     } catch {
       if (stopping) return false;
     }
 
-    const supportsWorkspaceAgents =
-      orca.api.major > 1 || (orca.api.major === 1 && orca.api.minor >= 10);
     if (supportsWorkspaceAgents && workspaceIds.length > 0) {
       for (let i = 0; i < workspaceIds.length; i += AGENTS_LIST_BATCH_SIZE) {
         if (stopping) return false;
@@ -1694,16 +1824,24 @@ async function refreshHostMetadata(orca: Host, force = false): Promise<boolean> 
         );
         if (stopping) return false;
         for (const res of results) {
-          if (!res.ok) continue;
-          agentsListSucceeded = true;
+          if (!res.ok) {
+            failedWorkspaceIds.add(res.wsId);
+            continue;
+          }
+          succeededWorkspaceIds.add(res.wsId);
+          const wsMap = new Map<string, LiveAgentRecord>();
           ingestAgentsListResponse(res.raw, {
             workspaceId: res.wsId,
             observedAt: pollStartedAt,
             rawWorkspaceSeatMap: nextRawWsSeatMap,
-            polledAgentsMap,
+            polledAgentsMap: wsMap,
             liveTaskTitlesBySessionId,
             liveTaskTitlesByTerminalId,
+            matchedSessionIds: freshMatchedSessionIds,
+            matchedTerminalIds: freshMatchedTerminalIds,
+            matchedPaneKeys: freshMatchedPaneKeys,
           });
+          freshByWorkspace.set(res.wsId, [...wsMap.values()]);
         }
       }
     }
@@ -1736,14 +1874,61 @@ async function refreshHostMetadata(orca: Host, force = false): Promise<boolean> 
   rawWorkspaceSeatCache = nextRawWsSeatMap;
   workspaceSeatsByWorkspaceIdCache = nextSafeWsSeatMap;
 
-  if (agentsListSucceeded) {
-    polledLiveAgentsCache = [...polledAgentsMap.values()];
-    hasLiveAgentsPoll = true;
+  const anyPollSucceeded = focusedPollSucceeded || succeededWorkspaceIds.size > 0;
+  if (anyPollSucceeded) {
+    hasAnyLiveAgentsPoll = true;
+    const fullCoverageThisPoll =
+      hasWorkspaceList &&
+      workspaceListSucceeded &&
+      !workspaceListTruncated &&
+      droppedWorkspaceCount === 0 &&
+      supportsWorkspaceAgents &&
+      failedWorkspaceIds.size === 0 &&
+      (workspaceIds.length > 0 || focusedPollSucceeded);
+
     const pollStartedMs = Date.parse(pollStartedAt);
-    for (const [key, entry] of [...liveHostOverlay.entries()]) {
-      const entryObsMs = Date.parse(entry.observed_at);
-      if (Number.isFinite(entryObsMs) && Number.isFinite(pollStartedMs) && entryObsMs <= pollStartedMs) {
-        liveHostOverlay.delete(key);
+    if (fullCoverageThisPoll) {
+      polledAgentsByWorkspace = freshByWorkspace;
+      hasFullLiveCoverage = true;
+      for (const [key, entry] of [...liveHostOverlay.entries()]) {
+        const entryObsMs = Date.parse(entry.observed_at);
+        if (Number.isFinite(entryObsMs) && Number.isFinite(pollStartedMs) && entryObsMs <= pollStartedMs) {
+          liveHostOverlay.delete(key);
+          liveHostOverlayMeta.delete(key);
+        }
+      }
+    } else {
+      hasFullLiveCoverage = false;
+      if (focusedPollSucceeded && freshByWorkspace.has('__focused__')) {
+        polledAgentsByWorkspace.set('__focused__', freshByWorkspace.get('__focused__')!);
+      }
+      for (const wsId of succeededWorkspaceIds) {
+        if (freshByWorkspace.has(wsId)) {
+          polledAgentsByWorkspace.set(wsId, freshByWorkspace.get(wsId)!);
+        }
+      }
+      for (const [key, entry] of [...liveHostOverlay.entries()]) {
+        const entryObsMs = Date.parse(entry.observed_at);
+        if (!Number.isFinite(entryObsMs) || !Number.isFinite(pollStartedMs) || entryObsMs > pollStartedMs) {
+          continue;
+        }
+        const metaWsIds = liveHostOverlayMeta.get(key)?.rawWorkspaceIds ?? [];
+        const wsCandidates = metaWsIds.length > 0 ? metaWsIds : (entry.workspace_id ? [entry.workspace_id] : []);
+        const coveredBySucceededWs =
+          wsCandidates.length > 0 &&
+          wsCandidates.some(id => succeededWorkspaceIds.has(id)) &&
+          wsCandidates.every(id => !failedWorkspaceIds.has(id));
+        const paneSid = extractStructuredSessionIdFromPaneKey(entry.pane_key);
+        const directlyReturned = Boolean(
+          (entry.session_id && freshMatchedSessionIds.has(entry.session_id)) ||
+            (paneSid && freshMatchedSessionIds.has(paneSid)) ||
+            (entry.terminal_id && freshMatchedTerminalIds.has(entry.terminal_id)) ||
+            (entry.pane_key && freshMatchedPaneKeys.has(entry.pane_key)),
+        );
+        if (coveredBySucceededWs || directlyReturned) {
+          liveHostOverlay.delete(key);
+          liveHostOverlayMeta.delete(key);
+        }
       }
     }
   }
@@ -1770,7 +1955,7 @@ function recordHostEvent(orca: Host, p: Record<string, unknown>) {
     for (const rawWsId of extracted.rawWorkspaceIds) {
       trackRecentHostWorkspace(rawWsId);
     }
-    upsertLiveHostOverlay(extracted.record);
+    upsertLiveHostOverlay(extracted.record, extracted.rawWorkspaceIds);
     overlayChanged = composeHostMetadata().changed;
   }
 

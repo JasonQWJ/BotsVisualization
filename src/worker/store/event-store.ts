@@ -674,17 +674,17 @@ ON CONFLICT(link_id) DO UPDATE SET
       projectId !== undefined
         ? (this.db
             .prepare(
-              "SELECT source_time, observed_at FROM events WHERE type NOT IN ('gap', 'baseline') AND json_extract(entity_json, '$.project_id') = ? AND observed_at <= ? AND ((source_time IS NOT NULL AND source_time >= ? AND source_time <= ?) OR (source_time IS NULL AND observed_at >= ?))",
+              "SELECT source_time, observed_at FROM events WHERE type NOT IN ('gap', 'baseline') AND json_extract(entity_json, '$.project_id') = ? AND observed_at <= ? AND ((source_time IS NOT NULL AND source_time != '' AND source_time >= ? AND source_time <= ?) OR ((source_time IS NULL OR source_time = '' OR source_time > ?) AND observed_at >= ?))",
             )
-            .all(projectId, atUtcIso, windowStartIso, atUtcIso, windowStartIso) as {
+            .all(projectId, atUtcIso, windowStartIso, atUtcIso, atUtcIso, windowStartIso) as {
             source_time: string | null;
             observed_at: string;
           }[])
         : (this.db
             .prepare(
-              "SELECT source_time, observed_at FROM events WHERE type NOT IN ('gap', 'baseline') AND observed_at <= ? AND ((source_time IS NOT NULL AND source_time >= ? AND source_time <= ?) OR (source_time IS NULL AND observed_at >= ?))",
+              "SELECT source_time, observed_at FROM events WHERE type NOT IN ('gap', 'baseline') AND observed_at <= ? AND ((source_time IS NOT NULL AND source_time != '' AND source_time >= ? AND source_time <= ?) OR ((source_time IS NULL OR source_time = '' OR source_time > ?) AND observed_at >= ?))",
             )
-            .all(atUtcIso, windowStartIso, atUtcIso, windowStartIso) as {
+            .all(atUtcIso, windowStartIso, atUtcIso, atUtcIso, windowStartIso) as {
             source_time: string | null;
             observed_at: string;
           }[]);
