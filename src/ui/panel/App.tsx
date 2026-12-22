@@ -75,11 +75,8 @@ export function App() {
     [displayView, roleModels, effectiveLinks],
   );
 
-  const activeCount = useMemo(
-    () =>
-      roleModels.filter(r =>
-        ['working', 'waiting_human', 'blocked', 'suspected_stall'].includes(r.state),
-      ).length,
+  const workingCount = useMemo(
+    () => roleModels.filter(r => r.primaryBucket === 'working').length,
     [roleModels],
   );
 
@@ -138,7 +135,7 @@ export function App() {
       <div className="panel-heading">
         <h1>团队概览</h1>
         <p className="panel-sub">
-          今天 · 6 个角色{activeCount > 0 ? ` · ${activeCount} 位推进中` : ''}
+          今天 · 6 个角色{workingCount > 0 ? ` · ${workingCount} 位工作中` : ''}
         </p>
       </div>
 
@@ -229,10 +226,11 @@ export function App() {
 
           return (
             <div
-              className="panel-role"
+              className={`panel-role bucket-${r.primaryBucket}`}
               key={r.id}
               data-testid={`panel-seat-${r.id}`}
               data-state={r.state}
+              data-bucket={r.primaryBucket}
             >
               <span className={`avatar avatar-sm ${r.meta.tone}`} aria-hidden="true">
                 {r.meta.mark}
@@ -248,11 +246,21 @@ export function App() {
                 <span className={`panel-role-task${r.hasExplicitTask ? '' : ' is-fallback'}`}>
                   {r.taskTitle}
                 </span>
+                {r.secondaryNote && (
+                  <span className="panel-role-secondary" title={r.secondaryNote}>
+                    {r.secondaryNote}
+                  </span>
+                )}
+                {r.vitalityLabel && (
+                  <span className="panel-role-vitality" title={r.vitalityLabel}>
+                    {r.vitalityLabel}
+                  </span>
+                )}
                 {usageLine && <span className="panel-role-usage">{usageLine}</span>}
               </div>
-              <span className={`status ${r.statusTone}`}>
+              <span className={`status bucket-${r.primaryBucket}`}>
                 <i aria-hidden="true" />
-                {r.statusLabel}
+                {r.primaryStatusLabel}
               </span>
             </div>
           );

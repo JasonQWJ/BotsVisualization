@@ -21,6 +21,8 @@ import {
 export type AvatarTone = 'gold' | 'purple' | 'blue' | 'teal' | 'pink' | 'gray';
 export type DisplaySeatState = SeatState | 'waiting';
 export type StatusTone = 'working' | 'waiting' | 'external_wait' | 'review' | 'muted';
+export type PrimaryStatusBucket = 'working' | 'attention' | 'idle' | 'gap';
+export type LiveStatusSource = 'live_agents' | 'host_event' | 'historical' | null;
 
 export interface SeatMeta {
   id: SeatId;
@@ -108,6 +110,14 @@ export interface RoleCardModel {
   state: DisplaySeatState;
   statusLabel: string;
   statusTone: StatusTone;
+  primaryBucket: PrimaryStatusBucket;
+  primaryStatusLabel: string;
+  secondaryNote: string | null;
+  recentCompletedTitle: string | null;
+  liveActiveSessions: number | null;
+  stateStartedAt: string | null;
+  liveStatusSource: LiveStatusSource;
+  vitalityLabel: string | null;
   taskTitle: string;
   hasExplicitTask: boolean;
   summary: string | null;
@@ -131,6 +141,8 @@ export interface ProjectMemberRow {
   taskTitle: string;
   stateLabel: string;
   statusTone: StatusTone;
+  primaryBucket: PrimaryStatusBucket;
+  primaryStatusLabel: string;
   selectId: string;
 }
 
@@ -600,16 +612,30 @@ export function buildDisplaySnapshot(
     return out;
   });
 
-  // In live mode, preserve raw seat display fields & live aggregates (never in replay).
+  // In live mode, preserve raw seat display fields & live vitality aggregates (never in replay).
   const snapSeatById = new Map<SeatId, SeatView>(snapshot.seats.map(s => [s.id, s]));
   const enrichedSeats: SeatView[] = projected.seats.map(projSeat => {
-    if (isReplay) return projSeat;
+    if (isReplay) {
+      const {
+        live_active_sessions: _sessions,
+        state_started_at: _startedAt,
+        live_status_source: _source,
+        ...replaySeat
+      } = projSeat;
+      return replaySeat;
+    }
     const snapSeat = snapSeatById.get(projSeat.id);
     if (!snapSeat) return projSeat;
+    const {
+      live_active_sessions: projLiveSessions,
+      state_started_at: projStartedAt,
+      live_status_source: projStatusSource,
+      ...baseSeat
+    } = projSeat;
     const useSnapState =
       (snapSeat.state as string) !== 'unknown' || (projSeat.state as string) === 'unknown';
-    return {
-      ...projSeat,
+    const liveSeat: SeatView = {
+      ...baseSeat,
       state: useSnapState ? snapSeat.state : projSeat.state,
       needs_you: snapSeat.needs_you ?? projSeat.needs_you,
       sessions: snapSeat.sessions ?? projSeat.sessions,
@@ -622,6 +648,31 @@ export function buildDisplaySnapshot(
       summary: snapSeat.summary ?? projSeat.summary ?? null,
       usage_today: snapSeat.usage_today ?? projSeat.usage_today ?? null,
     };
+
+    const rawLiveSessions =
+      snapSeat.live_active_sessions !== undefined ? snapSeat.live_active_sessions : projLiveSessions;
+    if (typeof rawLiveSessions === 'number' && Number.isFinite(rawLiveSessions) && rawLiveSessions >= 0) {
+      liveSeat.live_active_sessions = Math.floor(rawLiveSessions);
+    }
+
+    const rawStartedAt =
+      snapSeat.state_started_at !== undefined ? snapSeat.state_started_at : projStartedAt;
+    if (rawStartedAt === null || typeof rawStartedAt === 'string') {
+      liveSeat.state_started_at = rawStartedAt;
+    }
+
+    const rawStatusSource =
+      snapSeat.live_status_source !== undefined ? snapSeat.live_status_source : projStatusSource;
+    if (
+      rawStatusSource === null ||
+      rawStatusSource === 'live_agents' ||
+      rawStatusSource === 'host_event' ||
+      rawStatusSource === 'historical'
+    ) {
+      liveSeat.live_status_source = rawStatusSource;
+    }
+
+    return liveSeat;
   });
 
   // Merge extra snapshot edges when absent from projection (only active / observed in replay).
@@ -644,8 +695,9 @@ export function buildDisplaySnapshot(
     }
   }
 
-  return {
-    ...projected,
+  const { activity_buckets: projBuckets, ...baseProjected } = projected;
+  const outSnapshot: Snapshot = {
+    ...baseProjected,
     generated_at: isReplay ? atIso : projected.generated_at,
     mode: snapshot.mode,
     seats: enrichedSeats,
@@ -655,6 +707,84 @@ export function buildDisplaySnapshot(
     links: snapshot.links ?? projected.links,
     open_gaps: snapshot.open_gaps,
   };
+
+  if (!isReplay) {
+    const rawBuckets =
+      snapshot.activity_buckets !== undefined ? snapshot.activity_buckets : projBuckets;
+    if (Array.isArray(rawBuckets)) {
+      outSnapshot.activity_buckets = rawBuckets
+        .filter(n => typeof n === 'number' && Number.isFinite(n) && n >= 0)
+        .map(n => Math.floor(n));
+    }
+  }
+
+  return outSnapshot;
+}
+
+export function formatPrimaryBucket(
+  state: DisplaySeatState,
+  needsYouCount: number,
+  inReplayGap: boolean,
+): { bucket: PrimaryStatusBucket; label: string } {
+  if (inReplayGap) return { bucket: 'gap', label: '覆盖不足' };
+  if (state === 'waiting_human' || state === 'blocked' || needsYouCount > 0) {
+    return { bucket: 'attention', label: '等你拍板' };
+  }
+  if (state === 'working') {
+    return { bucket: 'working', label: '工作中' };
+  }
+  return { bucket: 'idle', label: '空闲' };
+}
+
+export function formatElapsedDuration(
+  startedAtIso: string | null | undefined,
+  referenceMs: number,
+): string | null {
+  if (!startedAtIso || !Number.isFinite(referenceMs)) return null;
+  const startMs = Date.parse(startedAtIso);
+  if (!Number.isFinite(startMs)) return null;
+  const diffSec = Math.max(0, Math.floor((referenceMs - startMs) / 1000));
+  if (diffSec < 60) return '<1m';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m`;
+  if (diffSec < 86_400) {
+    const hours = Math.floor(diffSec / 3600);
+    const mins = Math.floor((diffSec % 3600) / 60);
+    return mins > 0 ? `${hours}h${mins}m` : `${hours}h`;
+  }
+  return `${Math.floor(diffSec / 86_400)}d`;
+}
+
+export function formatSeatVitalityLabel(params: {
+  bucket: PrimaryStatusBucket;
+  liveActiveSessions: number | null;
+  stateStartedAt: string | null;
+  liveStatusSource: LiveStatusSource;
+  referenceMs: number;
+  isReplay: boolean;
+  inReplayGap: boolean;
+}): string | null {
+  const {
+    bucket,
+    liveActiveSessions,
+    stateStartedAt,
+    liveStatusSource,
+    referenceMs,
+    isReplay,
+    inReplayGap,
+  } = params;
+  if (bucket !== 'working' || isReplay || inReplayGap) return null;
+  const parts: string[] = [];
+  if (liveActiveSessions !== null && liveActiveSessions > 0) {
+    parts.push(`${liveActiveSessions} 个活跃会话`);
+  }
+  if (liveStatusSource === 'live_agents' || liveStatusSource === 'host_event') {
+    parts.push('实时');
+  }
+  const elapsed = formatElapsedDuration(stateStartedAt, referenceMs);
+  if (elapsed) {
+    parts.push(`已运行 ${elapsed}`);
+  }
+  return parts.length > 0 ? parts.join(' · ') : null;
 }
 
 export function formatSeatStatus(
@@ -798,8 +928,14 @@ export function buildRoleCardModels(params: {
   atIso: string;
   isReplay: boolean;
   inReplayGap: boolean;
+  nowMs?: number;
 }): RoleCardModel[] {
-  const { view, links, telemetryMap, atIso, isReplay, inReplayGap } = params;
+  const { view, links, telemetryMap, atIso, isReplay, inReplayGap, nowMs } = params;
+  const atMs = Date.parse(atIso);
+  const referenceMs =
+    nowMs !== undefined && Number.isFinite(nowMs) && Number.isFinite(atMs) && Math.abs(nowMs - atMs) < 5 * 60_000
+      ? Math.max(atMs, nowMs)
+      : atMs;
   const projectNames = buildProjectNameMap(view, isReplay);
   const orderedEvents = [...view.events].sort(compareEventsAsc);
   const resolveCache = new Map<string, SeatId | null>();
@@ -893,6 +1029,11 @@ export function buildRoleCardModels(params: {
     const { label: statusLabel, tone: statusTone } = formatSeatStatus(
       seatId,
       effectiveState,
+      inReplayGap,
+    );
+    const { bucket: primaryBucket, label: primaryStatusLabel } = formatPrimaryBucket(
+      effectiveState,
+      effectiveNeedsYouCount,
       inReplayGap,
     );
 
@@ -1017,8 +1158,55 @@ export function buildRoleCardModels(params: {
           cleanHumanText(latestEventWithTitle?.task_title, 110) ??
           cleanHumanText(latestTaskNode?.task_title, 110) ??
           cleanHumanNodeLabel(latestTaskNode?.label, 'task'));
-    const hasExplicitTask = explicitTaskTitle !== null;
-    const taskTitle = explicitTaskTitle ?? fallbackTaskTitle(seatId, effectiveState, inReplayGap);
+    const isRecentlyDone = !inReplayGap && effectiveState === 'done';
+    const recentCompletedTitle = isRecentlyDone ? explicitTaskTitle : null;
+    const hasExplicitTask = !isRecentlyDone && explicitTaskTitle !== null;
+    const taskTitle = isRecentlyDone
+      ? fallbackTaskTitle(seatId, 'done', false)
+      : (explicitTaskTitle ?? fallbackTaskTitle(seatId, effectiveState, inReplayGap));
+
+    let secondaryNote: string | null = null;
+    if (!inReplayGap) {
+      if (effectiveState === 'waiting') {
+        secondaryNote = '有外部等待项 · 等待中';
+      } else if (effectiveState === 'done') {
+        secondaryNote = explicitTaskTitle ? `刚完成：${explicitTaskTitle}` : '近期已完成任务';
+      } else if (effectiveState === 'source_error') {
+        secondaryNote = '数据源状态受限';
+      } else if (effectiveState === 'suspected_stall') {
+        secondaryNote = '近期暂无新进展';
+      }
+    }
+
+    const liveActiveSessions =
+      !isReplay &&
+      !inReplayGap &&
+      typeof seatView.live_active_sessions === 'number' &&
+      Number.isFinite(seatView.live_active_sessions) &&
+      seatView.live_active_sessions >= 0
+        ? Math.floor(seatView.live_active_sessions)
+        : null;
+    const stateStartedAt =
+      !isReplay && !inReplayGap && typeof seatView.state_started_at === 'string'
+        ? seatView.state_started_at
+        : null;
+    const liveStatusSource: LiveStatusSource =
+      !isReplay &&
+      !inReplayGap &&
+      (seatView.live_status_source === 'live_agents' ||
+        seatView.live_status_source === 'host_event' ||
+        seatView.live_status_source === 'historical')
+        ? seatView.live_status_source
+        : null;
+    const vitalityLabel = formatSeatVitalityLabel({
+      bucket: primaryBucket,
+      liveActiveSessions,
+      stateStartedAt,
+      liveStatusSource,
+      referenceMs,
+      isReplay,
+      inReplayGap,
+    });
 
     const rawLiveSummary = !isReplay ? cleanHumanText(seatView.summary, 140) : null;
     const nonStaleLiveSummary =
@@ -1056,12 +1244,9 @@ export function buildRoleCardModels(params: {
         ? seatView.qa_round
         : null;
 
-    let tagLabel: string | null = null;
-    let tagTone: RoleCardModel['tagTone'] = null;
-    if (!inReplayGap && (effectiveState === 'waiting_human' || effectiveNeedsYouCount > 0)) {
-      tagLabel = '待你决定';
-      tagTone = 'waiting';
-    }
+    // Enforce single primary status indicator per card (PR #21 rule).
+    const tagLabel: string | null = null;
+    const tagTone: RoleCardModel['tagTone'] = null;
 
     const selectId = seatNode?.id ?? seatEvents.at(-1)?.event_id ?? `seat:${seatId}`;
 
@@ -1071,6 +1256,14 @@ export function buildRoleCardModels(params: {
       state: effectiveState,
       statusLabel,
       statusTone,
+      primaryBucket,
+      primaryStatusLabel,
+      secondaryNote,
+      recentCompletedTitle,
+      liveActiveSessions,
+      stateStartedAt,
+      liveStatusSource,
+      vitalityLabel,
       taskTitle,
       hasExplicitTask,
       summary,
@@ -1163,6 +1356,12 @@ export function buildProjectModels(params: {
 
     const rowState = deriveEventDisplayState(ev, role.state);
     const { label, tone } = formatSeatStatus(evSeat, rowState, inReplayGap);
+    const rowNeedsYouCount = rowState === 'waiting_human' || isHumanNeedsYouEvent(ev) ? 1 : 0;
+    const { bucket: primaryBucket, label: primaryStatusLabel } = formatPrimaryBucket(
+      rowState,
+      rowNeedsYouCount,
+      inReplayGap,
+    );
 
     const taskNode = view.nodes.find(n => n.kind === 'task' && eventMatchesNodeId(ev, n.id));
     const taskTitle =
@@ -1171,7 +1370,7 @@ export function buildProjectModels(params: {
       cleanHumanNodeLabel(taskNode?.label, 'task') ??
       role.taskTitle;
 
-    if (rowState === 'waiting_human' || isHumanNeedsYouEvent(ev)) entry.needsYouCount += 1;
+    if (rowNeedsYouCount > 0) entry.needsYouCount += 1;
     if (rowState === 'blocked') entry.hasBlocked = true;
     if (evSeat === 'qa' && role.qaRound !== null) entry.qaRound = role.qaRound;
 
@@ -1181,6 +1380,8 @@ export function buildProjectModels(params: {
       taskTitle,
       stateLabel: label,
       statusTone: tone,
+      primaryBucket,
+      primaryStatusLabel,
       selectId: taskNode?.id ?? ev.event_id,
     });
   }
@@ -1194,9 +1395,11 @@ export function buildProjectModels(params: {
           entry.memberMap.set(role.id, {
             seatId: role.id,
             meta: role.meta,
-            taskTitle: role.taskTitle,
+            taskTitle: role.recentCompletedTitle ?? role.taskTitle,
             stateLabel: role.statusLabel,
             statusTone: role.statusTone,
+            primaryBucket: role.primaryBucket,
+            primaryStatusLabel: role.primaryStatusLabel,
             selectId: role.selectId,
           });
           if (role.needsYouCount > 0 || role.state === 'waiting_human') {
@@ -1212,9 +1415,11 @@ export function buildProjectModels(params: {
             entry.memberMap.set(role.id, {
               seatId: role.id,
               meta: role.meta,
-              taskTitle: role.taskTitle,
+              taskTitle: role.recentCompletedTitle ?? role.taskTitle,
               stateLabel: role.statusLabel,
               statusTone: role.statusTone,
+              primaryBucket: role.primaryBucket,
+              primaryStatusLabel: role.primaryStatusLabel,
               selectId: role.selectId,
             });
           }

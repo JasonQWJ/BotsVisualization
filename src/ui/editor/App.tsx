@@ -141,6 +141,7 @@ export function App() {
   const [speed, setSpeed] = useState(1);
   const [drawerTab, setDrawerTab] = useState<DrawerTabMode>('overview');
   const [measuredPaths, setMeasuredPaths] = useState<MeasuredConnector[]>([]);
+  const [liveClockMs, setLiveClockMs] = useState<number>(() => Date.now());
 
   const canvasBodyRef = useRef<HTMLDivElement | null>(null);
   const cardRefs = useRef<Map<SeatId, HTMLElement>>(new Map());
@@ -245,6 +246,13 @@ export function App() {
   }, [playing, replayAt === null, speed, end, sliderSpan]);
 
   const isReplay = replayAt !== null;
+  useEffect(() => {
+    if (isReplay) return;
+    setLiveClockMs(Date.now());
+    const timer = setInterval(() => setLiveClockMs(Date.now()), 30_000);
+    return () => clearInterval(timer);
+  }, [isReplay]);
+
   const atIso = useMemo(
     () =>
       replayAt === null
@@ -305,9 +313,10 @@ export function App() {
             atIso,
             isReplay,
             inReplayGap,
+            nowMs: isReplay ? undefined : liveClockMs,
           })
         : [],
-    [displayView, effectiveLinks, seatTelemetryMap, atIso, isReplay, inReplayGap],
+    [displayView, effectiveLinks, seatTelemetryMap, atIso, isReplay, inReplayGap, liveClockMs],
   );
 
   const roleById = useMemo(
@@ -403,13 +412,34 @@ export function App() {
     [ordered, effectiveLinks, start, sliderMax, atIso],
   );
 
-  const activeMembersCount = useMemo(
-    () =>
-      roleModels.filter(r =>
-        ['working', 'waiting_human', 'blocked', 'suspected_stall'].includes(r.state),
-      ).length,
+  const workingMembersCount = useMemo(
+    () => roleModels.filter(r => r.primaryBucket === 'working').length,
     [roleModels],
   );
+
+  const activityBuckets = useMemo(() => {
+    if (isReplay || inReplayGap || !Array.isArray(displayView?.activity_buckets)) {
+      return [];
+    }
+    return displayView.activity_buckets
+      .filter(n => typeof n === 'number' && Number.isFinite(n) && n >= 0)
+      .map(n => Math.floor(n));
+  }, [displayView?.activity_buckets, isReplay, inReplayGap]);
+
+  const activityMax = useMemo(
+    () => activityBuckets.reduce((m, v) => (v > m ? v : m), 0),
+    [activityBuckets],
+  );
+  const activityTotal = useMemo(
+    () => activityBuckets.reduce((sum, v) => sum + v, 0),
+    [activityBuckets],
+  );
+  const latestNonZeroBucketIdx = useMemo(() => {
+    for (let i = activityBuckets.length - 1; i >= 0; i--) {
+      if (activityBuckets[i] > 0) return i;
+    }
+    return activityBuckets.length - 1;
+  }, [activityBuckets]);
 
   // Measure card positions and build smooth SVG Bézier connectors.
   const measureConnectors = useCallback(() => {
@@ -693,10 +723,10 @@ export function App() {
         lead:
           inReplayGap
             ? '当前回放时刻覆盖不足，以下仅保留最后已知上下文。'
-            : selectedRole.summary ?? selectedRole.meta.roleSub,
-        body: selectedRole.taskTitle,
+            : selectedRole.summary ?? selectedRole.secondaryNote ?? selectedRole.meta.roleSub,
+        body: selectedRole.recentCompletedTitle ?? selectedRole.taskTitle,
         projectText: selectedRole.projectLabel,
-        statusText: selectedRole.statusLabel,
+        statusText: selectedRole.primaryStatusLabel,
         qaText:
           selectedRole.qaApplicable && selectedRole.qaRound !== null
             ? `QA 第 ${selectedRole.qaRound} / 2 轮`
@@ -1101,27 +1131,63 @@ export function App() {
         </div>
 
         <section className="overview" aria-label="团队摘要" data-testid="overview-metrics">
-          <div className="metric" data-testid="metric-active">
-            <div className="metric-icon tone-purple" aria-hidden="true">↗</div>
+          <div
+            className={`metric${workingMembersCount > 0 && !isReplay && !inReplayGap ? ' is-live-working' : ''}`}
+            data-testid="metric-active"
+          >
+            <div className="metric-icon tone-green" aria-hidden="true">↗</div>
             <div className="metric-text">
-              <div className="metric-title">正在推进</div>
+              <div className="metric-title metric-title-row">
+                <span>正在推进</span>
+                {workingMembersCount > 0 && !isReplay && !inReplayGap && (
+                  <span className="kpi-live-badge" data-testid="kpi-live-badge">
+                    <i aria-hidden="true" />
+                    实时
+                  </span>
+                )}
+              </div>
               <div className="metric-value">
                 {inReplayGap ? (
                   <>
                     暂不判断 <span>采集覆盖不完整</span>
                   </>
-                ) : activeMembersCount > 0 ? (
+                ) : workingMembersCount > 0 ? (
                   <>
-                    {activeMembersCount} 位成员{' '}
+                    {workingMembersCount} 位工作中{' '}
                     <span>{allProjects.length > 0 ? `跨 ${allProjects.length} 个项目` : '实时观测中'}</span>
                   </>
                 ) : (
                   <>
-                    0 位活跃 <span>暂无进行中任务</span>
+                    0 位工作中 <span>暂无进行中任务</span>
                   </>
                 )}
               </div>
             </div>
+            {activityBuckets.length > 0 && (
+              <div
+                className="kpi-sparkline"
+                data-testid="metric-activity-sparkline"
+                role="img"
+                aria-label={`近 ${activityBuckets.length} 个时段活跃计数，共 ${activityTotal} 次`}
+                title={`近 ${activityBuckets.length} 个时段实测活跃计数`}
+              >
+                {activityBuckets.map((count, idx) => {
+                  const pct =
+                    count === 0 || activityMax === 0
+                      ? 14
+                      : Math.max(22, Math.round((count / activityMax) * 100));
+                  const isZero = count === 0;
+                  const isLatest = idx === latestNonZeroBucketIdx && !isZero;
+                  return (
+                    <span
+                      key={idx}
+                      className={`kpi-spark-bar${isZero ? ' is-zero' : ''}${isLatest ? ' is-latest' : ''}`}
+                      style={{ height: `${pct}%` }}
+                    />
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           <button
@@ -1265,6 +1331,7 @@ export function App() {
                             const isExpanded = expandedParallelSeats.includes(r.id);
                             const isHighlighted = hasHighlight && connectedPath.activeSeatIds.has(r.id);
                             const isDimmed = hasHighlight && !connectedPath.activeSeatIds.has(r.id);
+                            const isLiveWorking = r.primaryBucket === 'working' && !isReplay && !inReplayGap;
 
                             return (
                               <article
@@ -1275,7 +1342,8 @@ export function App() {
                                 }}
                                 data-testid={`role-card-${r.id}`}
                                 data-node={r.id}
-                                className={`role-card${isHighlighted ? ' is-highlighted' : ''}${isDimmed ? ' is-dimmed' : ''}${isExpanded ? ' is-popover-open' : ''}`}
+                                data-bucket={r.primaryBucket}
+                                className={`role-card bucket-${r.primaryBucket}${isLiveWorking ? ' is-live-working' : ''}${isHighlighted ? ' is-highlighted' : ''}${isDimmed ? ' is-dimmed' : ''}${isExpanded ? ' is-popover-open' : ''}`}
                                 onMouseEnter={() => setHoveredSeat(r.id)}
                                 onMouseLeave={() => setHoveredSeat(prev => (prev === r.id ? null : prev))}
                                 onFocus={() => setHoveredSeat(r.id)}
@@ -1285,6 +1353,11 @@ export function App() {
                                   }
                                 }}
                               >
+                                {isLiveWorking && (
+                                  <div className="role-activity-bar" aria-hidden="true">
+                                    <span className="role-activity-shimmer" />
+                                  </div>
+                                )}
                                 <button
                                   type="button"
                                   className="role-head"
@@ -1297,9 +1370,9 @@ export function App() {
                                     <span className="role-name">{r.meta.roleName}</span>
                                     <span className="role-sub">{r.id}</span>
                                   </span>
-                                  <span className={`status ${r.statusTone}`}>
+                                  <span className={`status bucket-${r.primaryBucket}`}>
                                     <i aria-hidden="true" />
-                                    {r.statusLabel}
+                                    {r.primaryStatusLabel}
                                   </span>
                                 </button>
 
@@ -1313,14 +1386,33 @@ export function App() {
                                   <span className="task-link-text">{r.taskTitle}</span>
                                 </button>
 
+                                {r.secondaryNote && (
+                                  <div
+                                    className="role-secondary-note"
+                                    title={r.secondaryNote}
+                                  >
+                                    {r.secondaryNote}
+                                  </div>
+                                )}
+
                                 {r.projectLabel && (
                                   <div className="project-name">{r.projectLabel}</div>
                                 )}
 
                                 <div className="role-foot">
-                                  <span className="role-telemetry">
-                                    {r.telemetryText ?? ''}
-                                  </span>
+                                  {r.vitalityLabel ? (
+                                    <span
+                                      className="role-vitality"
+                                      data-testid={`role-vitality-${r.id}`}
+                                      title={r.vitalityLabel}
+                                    >
+                                      {r.vitalityLabel}
+                                    </span>
+                                  ) : (
+                                    <span className="role-telemetry">
+                                      {r.telemetryText ?? ''}
+                                    </span>
+                                  )}
                                   <span className="role-tags">
                                     {r.parallelCount > 1 && (
                                       <button
@@ -1331,18 +1423,6 @@ export function App() {
                                         onClick={() => toggleParallelExpand(r.id)}
                                       >
                                         并行 {r.parallelCount} 项
-                                      </button>
-                                    )}
-                                    {r.tagLabel && (
-                                      <button
-                                        type="button"
-                                        className="tag-button"
-                                        onClick={() => {
-                                          const target = attentionItems.find(a => a.seatId === r.id);
-                                          setSelected(target ? target.selectId : r.selectId);
-                                        }}
-                                      >
-                                        {r.tagLabel}
                                       </button>
                                     )}
                                   </span>
@@ -1400,19 +1480,35 @@ export function App() {
                     data-testid="panorama-connectors"
                     aria-label="角色间协作连线"
                   >
-                    {measuredPaths.map(({ connector, d, pulseX, pulseY }) => {
+                    {measuredPaths.map(({ connector, d }) => {
                       const isActive =
                         hasHighlight && connectedPath.activeConnectorIds.has(connector.id);
                       const isDimmed =
                         hasHighlight && !connectedPath.activeConnectorIds.has(connector.id);
+                      const isLiveActive =
+                        !isReplay &&
+                        !inReplayGap &&
+                        (roleById.get(connector.fromSeat)?.primaryBucket === 'working' ||
+                          roleById.get(connector.toSeat)?.primaryBucket === 'working');
                       return (
-                        <g key={connector.id}>
+                        <g key={connector.id} data-live-active={isLiveActive ? 'true' : 'false'}>
                           <path
                             d={d}
-                            className={`link-visible ${connector.kind}${isActive ? ' is-highlighted' : ''}${isDimmed ? ' is-dimmed' : ''}`}
+                            className={`link-visible ${connector.kind}${isLiveActive ? ' is-live-active' : ' is-calm-idle'}${isActive ? ' is-highlighted' : ''}${isDimmed ? ' is-dimmed' : ''}`}
                           />
-                          {connector.kind === 'message' && !isReplay && !isDimmed && (
-                            <circle cx={pulseX} cy={pulseY} r="2.5" className="link-pulse" />
+                          {isLiveActive && !isDimmed && (
+                            <>
+                              <path
+                                d={d}
+                                className={`link-flow ${connector.kind}${isActive ? ' is-highlighted' : ''}`}
+                                data-live-active="true"
+                              />
+                              <circle
+                                r="2.7"
+                                className="link-particle"
+                                style={{ offsetPath: `path("${d}")` }}
+                              />
+                            </>
                           )}
                           <path
                             d={d}
@@ -1514,7 +1610,7 @@ export function App() {
                                 >
                                   <span>{member.taskTitle}</span>
                                   <small>
-                                    {member.meta.roleName} · {member.stateLabel}
+                                    {member.meta.roleName} · {member.primaryStatusLabel}
                                   </small>
                                 </button>
                               </div>
@@ -1919,6 +2015,9 @@ export function App() {
                     {drawerContent.timeText && <span>{drawerContent.timeText}</span>}
                   </p>
                 </div>
+                <p className="drawer-honest-note" data-testid="drawer-honest-note">
+                  当前 Orca 插件接口暂不支持直接跳转会话
+                </p>
               </div>
 
               {selectedRole && selectedRole.parallelItems.length > 1 && !primaryGap && (
