@@ -114,6 +114,8 @@ export function App() {
     selected,
     setSelected,
     error,
+    refreshing,
+    lastRefreshedAt,
     loadingMore,
     hasMoreEvents,
     pendingSeqHole,
@@ -381,6 +383,7 @@ export function App() {
             links: effectiveLinks,
             atIso,
             inReplayGap,
+            isReplay,
           })
         : [],
     [displayView, roleModels, effectiveLinks, atIso, inReplayGap],
@@ -1052,13 +1055,25 @@ export function App() {
               </button>
             </span>
           )}
+          {lastRefreshedAt ? (
+            <span className="refresh-updated-at" data-testid="cockpit-last-updated">
+              已更新 {formatClockTimeWithSeconds(lastRefreshedAt)}
+            </span>
+          ) : snapshot?.generated_at ? (
+            <span className="refresh-updated-at" data-testid="cockpit-last-updated">
+              已更新 {formatClockTime(snapshot.generated_at)}
+            </span>
+          ) : null}
           <button
             type="button"
             className="top-button"
             data-testid="cockpit-refresh"
+            disabled={refreshing}
+            aria-busy={refreshing || undefined}
             onClick={() => void refresh()}
           >
-            {zh.refresh}
+            {refreshing && <span className="refresh-spinner" aria-hidden="true" />}
+            <span>{refreshing ? zh.refreshing : zh.refresh}</span>
           </button>
         </div>
       </header>

@@ -11,10 +11,11 @@ import {
   buildAttentionItems,
   buildDisplaySnapshot,
   buildRoleCardModels,
+  formatClockTime,
 } from '../human-display';
 
 export function App() {
-  const { snapshot, error, resetNotice, open, refresh } = useCockpit();
+  const { snapshot, error, resetNotice, refreshing, lastRefreshedAt, open, refresh } = useCockpit();
   const [notice, setNotice] = useState('');
 
   useEffect(() => {
@@ -70,6 +71,7 @@ export function App() {
             links: effectiveLinks,
             atIso: displayView.generated_at,
             inReplayGap: false,
+            isReplay: false,
           })
         : [],
     [displayView, roleModels, effectiveLinks],
@@ -113,6 +115,7 @@ export function App() {
         : null;
 
   const primaryAttention = attentionItems[0] ?? null;
+  const lastUpdatedClock = formatClockTime(lastRefreshedAt ?? snapshot?.generated_at);
 
   const handleOpenCockpit = async () => {
     setNotice(await open());
@@ -126,9 +129,12 @@ export function App() {
           type="button"
           className="panel-refresh-btn"
           data-testid="panel-refresh"
+          disabled={refreshing}
+          aria-busy={refreshing || undefined}
           onClick={() => void refresh()}
         >
-          {zh.refresh}
+          {refreshing && <span className="refresh-spinner" aria-hidden="true" />}
+          <span>{refreshing ? zh.refreshing : zh.refresh}</span>
         </button>
       </div>
 
@@ -136,6 +142,14 @@ export function App() {
         <h1>团队概览</h1>
         <p className="panel-sub">
           今天 · 6 个角色{workingCount > 0 ? ` · ${workingCount} 位工作中` : ''}
+          {lastUpdatedClock && (
+            <>
+              {' · '}
+              <span className="panel-updated-at" data-testid="panel-last-updated">
+                已更新 {lastUpdatedClock}
+              </span>
+            </>
+          )}
         </p>
       </div>
 

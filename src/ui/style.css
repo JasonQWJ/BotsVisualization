@@ -357,9 +357,44 @@ dd {
   min-height: 30px;
 }
 
-.top-button:hover {
+.top-button:hover:not(:disabled) {
   background: #262b38;
   border-color: #555e73;
+}
+
+.top-button:disabled {
+  opacity: 0.68;
+  cursor: wait;
+}
+
+.refresh-updated-at {
+  font-size: 11.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.refresh-spinner {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(230, 232, 240, 0.28);
+  border-top-color: currentColor;
+  flex: none;
+  display: inline-block;
+  box-sizing: border-box;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .refresh-spinner {
+    animation: bv-spin 0.75s linear infinite;
+  }
+}
+
+@keyframes bv-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .scope-chip {
@@ -2550,7 +2585,7 @@ dialog.drawer-dialog::backdrop {
   min-inline-size: 0;
 }
 
-.panel-kicker span {
+.panel-kicker > span {
   min-inline-size: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2558,7 +2593,11 @@ dialog.drawer-dialog::backdrop {
 }
 
 .panel-refresh-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   flex-shrink: 0;
+  white-space: nowrap;
   border: 1px solid var(--line-strong);
   background: #1a1e28;
   color: #d9deeb;
@@ -2567,8 +2606,19 @@ dialog.drawer-dialog::backdrop {
   font-size: 11px;
 }
 
-.panel-refresh-btn:hover {
+.panel-refresh-btn:hover:not(:disabled) {
   background: #252a37;
+}
+
+.panel-refresh-btn:disabled {
+  opacity: 0.68;
+  cursor: wait;
+}
+
+.panel-updated-at {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: var(--muted);
 }
 
 .panel-heading h1 {

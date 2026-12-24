@@ -634,6 +634,14 @@ export function buildDisplaySnapshot(
     } = projSeat;
     const useSnapState =
       (snapSeat.state as string) !== 'unknown' || (projSeat.state as string) === 'unknown';
+    const authoritativeNoNeedsYou =
+      !isReplay &&
+      snapSeat.needs_you === 0 &&
+      (snapSeat.state as string) !== 'waiting_human' &&
+      (snapSeat.state as string) !== 'blocked';
+    const suppressStaleNeedsYouFallback =
+      authoritativeNoNeedsYou &&
+      ((projSeat.needs_you ?? 0) > 0 || (projSeat.state as string) === 'waiting_human');
     const liveSeat: SeatView = {
       ...baseSeat,
       state: useSnapState ? snapSeat.state : projSeat.state,
@@ -643,9 +651,24 @@ export function buildDisplaySnapshot(
       qa_applicable: projSeat.qa_applicable || snapSeat.qa_applicable,
       usage_tokens: snapSeat.usage_tokens ?? projSeat.usage_tokens,
       quota_fraction: snapSeat.quota_fraction ?? projSeat.quota_fraction,
-      project_name: snapSeat.project_name ?? projSeat.project_name ?? null,
-      task_title: snapSeat.task_title ?? projSeat.task_title ?? null,
-      summary: snapSeat.summary ?? projSeat.summary ?? null,
+      project_name:
+        snapSeat.project_name !== undefined
+          ? snapSeat.project_name
+          : suppressStaleNeedsYouFallback
+            ? null
+            : (projSeat.project_name ?? null),
+      task_title:
+        snapSeat.task_title !== undefined
+          ? snapSeat.task_title
+          : suppressStaleNeedsYouFallback
+            ? null
+            : (projSeat.task_title ?? null),
+      summary:
+        snapSeat.summary !== undefined
+          ? snapSeat.summary
+          : suppressStaleNeedsYouFallback
+            ? null
+            : (projSeat.summary ?? null),
       usage_today: snapSeat.usage_today ?? projSeat.usage_today ?? null,
     };
 
@@ -971,7 +994,23 @@ export function buildRoleCardModels(params: {
       quota_fraction: null,
     };
     const seatNode = view.nodes.find(n => n.seat === seatId);
-    const seatEvents = eventsBySeat.get(seatId) ?? [];
+    const rawSeatState = seatView.state as string;
+    const seatItemStatus = (seatView as unknown as Record<string, unknown>).item_status;
+    // In live mode, trust the worker's authoritative needs_you === 0 so truncated
+    // packed event windows cannot resurrect closed items into waiting_human / 需要你.
+    const authoritativeNoNeedsYou =
+      !isReplay &&
+      seatView.needs_you === 0 &&
+      rawSeatState !== 'waiting_human' &&
+      rawSeatState !== 'blocked';
+    const rawSeatEvents = eventsBySeat.get(seatId) ?? [];
+    const seatEvents = authoritativeNoNeedsYou
+      ? rawSeatEvents.filter(
+          ev =>
+            !isHumanNeedsYouEvent(ev) &&
+            deriveEventDisplayState(ev, 'unknown') !== 'waiting_human',
+        )
+      : rawSeatEvents;
 
     // Track per-entity latest state to cleanly distinguish external waits from human needs_you.
     const entityStates = new Map<string, DisplaySeatState>();
@@ -993,8 +1032,6 @@ export function buildRoleCardModels(params: {
       else if (st === 'working' || st === 'blocked') activeWorkOrBlockCount += 1;
     }
 
-    const rawSeatState = seatView.state as string;
-    const seatItemStatus = (seatView as unknown as Record<string, unknown>).item_status;
     let effectiveState: DisplaySeatState;
     let effectiveNeedsYouCount: number;
     if (
@@ -1020,11 +1057,12 @@ export function buildRoleCardModels(params: {
       !['working', 'blocked', 'source_error', 'suspected_stall'].includes(rawSeatState)
     ) {
       effectiveState = 'waiting';
-      effectiveNeedsYouCount = humanNeedsEntityCount;
+      effectiveNeedsYouCount = authoritativeNoNeedsYou ? 0 : humanNeedsEntityCount;
     } else {
       effectiveState = seatView.state;
-      effectiveNeedsYouCount =
-        humanNeedsEntityCount > 0
+      effectiveNeedsYouCount = authoritativeNoNeedsYou
+        ? 0
+        : humanNeedsEntityCount > 0
           ? humanNeedsEntityCount
           : externalWaitEntityCount > 0
             ? 0
@@ -1957,16 +1995,28 @@ export function buildAttentionItems(params: {
   links: LinkRow[];
   atIso: string;
   inReplayGap: boolean;
+  isReplay?: boolean;
 }): AttentionItem[] {
-  const { roleModels, view, links, atIso, inReplayGap } = params;
+  const { roleModels, view, links, atIso, inReplayGap, isReplay = false } = params;
   if (inReplayGap) return [];
 
   const orderedEvents = [...view.events].sort(compareEventsAsc);
   const resolveCache = new Map<string, SeatId | null>();
+  const seatViewById = new Map<SeatId, SeatView>(view.seats.map(s => [s.id, s]));
   const items: AttentionItem[] = [];
 
   for (const role of roleModels) {
-    const isDecision = role.state === 'waiting_human' || role.needsYouCount > 0;
+    const rawSeat = seatViewById.get(role.id);
+    const rawSeatState = rawSeat?.state as string | undefined;
+    const authoritativeNoNeedsYou =
+      !isReplay &&
+      rawSeat !== undefined &&
+      rawSeat.needs_you === 0 &&
+      rawSeatState !== 'waiting_human' &&
+      rawSeatState !== 'blocked';
+
+    const isDecision =
+      !authoritativeNoNeedsYou && (role.state === 'waiting_human' || role.needsYouCount > 0);
     const isBlocked = role.state === 'blocked';
     if (!isDecision && !isBlocked) continue;
 

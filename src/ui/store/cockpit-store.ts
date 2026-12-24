@@ -215,12 +215,15 @@ interface CockpitState {
   selected: string | null;
   error: string | null;
   busy: boolean;
+  refreshing: boolean;
+  lastRefreshedAt: string | null;
   loadingMore: boolean;
   // Historical backfill state (decoupled from forward tail polling)
   backfillCursor: string | null;
   backfillTargetSeq: number | null;
   backfillLoadedSeq: number | null;
   backfillComplete: boolean;
+  hasLoadedExtraPages: boolean;
   pendingSeqHole: PendingSeqHole | null;
   // Forward tail polling state
   tailCursor: string | null;
@@ -251,11 +254,14 @@ export const useCockpit = create<CockpitState>((set, get) => ({
   selected: null,
   error: null,
   busy: false,
+  refreshing: false,
+  lastRefreshedAt: null,
   loadingMore: false,
   backfillCursor: null,
   backfillTargetSeq: null,
   backfillLoadedSeq: null,
   backfillComplete: true,
+  hasLoadedExtraPages: false,
   pendingSeqHole: null,
   tailCursor: null,
   tailCursorSeq: null,
@@ -282,6 +288,7 @@ export const useCockpit = create<CockpitState>((set, get) => ({
       backfillTargetSeq: null,
       backfillLoadedSeq: null,
       backfillComplete: true,
+      hasLoadedExtraPages: false,
       pendingSeqHole: null,
       tailCursor: null,
       tailCursorSeq: null,
@@ -294,19 +301,22 @@ export const useCockpit = create<CockpitState>((set, get) => ({
   },
   refresh: async (opts?: RefreshOptions) => {
     if (get().busy) return;
-    set({ busy: true });
+    set({ busy: true, refreshing: true });
     try {
       if (import.meta.env.VITE_BUILD_MOCK === '1' && mock && !window.orca) {
         const { syntheticSnapshot } = await import('../../../tests/fixtures/synthetic');
         const snap = syntheticSnapshot();
         const bounds = computeSeqBounds(snap.events);
+        const refreshedAt = new Date().toISOString();
         set(state => ({
           snapshot: snap,
           error: null,
+          lastRefreshedAt: refreshedAt,
           backfillCursor: null,
           backfillTargetSeq: null,
           backfillLoadedSeq: null,
           backfillComplete: true,
+          hasLoadedExtraPages: false,
           pendingSeqHole: null,
           tailCursor: null,
           tailCursorSeq: null,
@@ -344,7 +354,10 @@ export const useCockpit = create<CockpitState>((set, get) => ({
       const scopeChanged = (state.serverProjectId || undefined) !== effectiveProjectId;
       const resetRequired = data.reset_required === true;
       const isInitial = state.snapshot === null;
-      const shouldReplace = isInitial || resetRequired || Boolean(opts?.resetHistory) || scopeChanged;
+      const shouldResetHistory = isInitial || resetRequired || Boolean(opts?.resetHistory) || scopeChanged;
+      const hasBackfillOrExtraPages = state.backfillLoadedSeq !== null || state.hasLoadedExtraPages;
+      // Cleanly replace the default packed window on live refresh unless the user loaded extra pages.
+      const shouldReplace = shouldResetHistory || !hasBackfillOrExtraPages;
       const incomingEvents = Array.isArray(data.events) ? data.events : [];
       const existingEvents =
         !shouldReplace && state.snapshot?.events ? state.snapshot.events : [];
@@ -424,6 +437,7 @@ export const useCockpit = create<CockpitState>((set, get) => ({
         : opts?.preserveResetNotice
           ? state.resetNotice
           : null;
+      const refreshedAt = new Date().toISOString();
 
       set({
         snapshot: {
@@ -434,10 +448,12 @@ export const useCockpit = create<CockpitState>((set, get) => ({
           reset_required: resetRequired,
         },
         error: null,
+        lastRefreshedAt: refreshedAt,
         backfillCursor: nextBackfillCursor,
         backfillTargetSeq: nextBackfillTargetSeq,
         backfillLoadedSeq: nextBackfillLoadedSeq,
         backfillComplete: nextBackfillComplete,
+        hasLoadedExtraPages: shouldReplace ? false : state.hasLoadedExtraPages,
         pendingSeqHole: nextPendingSeqHole,
         tailCursor: nextTailCursor,
         tailCursorSeq: nextTailCursorSeq,
@@ -452,7 +468,7 @@ export const useCockpit = create<CockpitState>((set, get) => ({
     } catch (e) {
       set({ error: String(e) });
     } finally {
-      set({ busy: false });
+      set({ busy: false, refreshing: false });
     }
   },
   loadMoreEvents: async (opts?: LoadMoreOptions) => {
@@ -512,6 +528,7 @@ export const useCockpit = create<CockpitState>((set, get) => ({
           backfillTargetSeq: null,
           backfillLoadedSeq: null,
           backfillComplete: true,
+          hasLoadedExtraPages: false,
           pendingSeqHole: null,
           tailCursor: null,
           tailCursorSeq: null,
@@ -632,6 +649,9 @@ export const useCockpit = create<CockpitState>((set, get) => ({
           backfillTargetSeq: doneBackfill ? null : targetSeq,
           backfillLoadedSeq: doneBackfill ? null : nextLoadedSeq,
           backfillComplete: doneBackfill,
+          hasLoadedExtraPages:
+            merged.length > 0 &&
+            (addedCount > 0 || !doneBackfill || latestState.hasLoadedExtraPages),
           pendingSeqHole: nextPendingSeqHole,
           cursorProjectId: effectiveProjectId,
           lastSeq: mergedBounds.maxSeq,
@@ -662,6 +682,7 @@ export const useCockpit = create<CockpitState>((set, get) => ({
               }
             : null,
           backfillComplete: true,
+          hasLoadedExtraPages: addedCount > 0 || latestState.hasLoadedExtraPages,
           pendingSeqHole: null,
           tailCursor: nextTailCursor,
           tailCursorSeq: nextTailCursorSeq,

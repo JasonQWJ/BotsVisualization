@@ -13,6 +13,7 @@ export const zh = {
   mock: '演示数据 · 非真实状态',
   empty: '选择角色、任务、连线或关键时刻查看详情',
   refresh: '刷新',
+  refreshing: '刷新中…',
   loadMore: '加载更多记录',
   loadingMore: '加载中…',
   quotaMissing: '未提供',
