@@ -50,6 +50,7 @@ const FORGE_URL_PATH_RE =
   /^\/[A-Za-z0-9_.-]{1,100}\/([A-Za-z0-9_.-]{2,80}?)(?:\.git)?\/(?:-\/)?(?:pull|pulls|issues|merge_requests|commit|commits|tree|blob|compare)(?:\/|$)/i;
 const MAX_BATCH_EVENTS = 500;
 const MAX_BATCH_BYTES = 200 * 1024;
+const MIN_PLAUSIBLE_EPOCH_MS = Date.UTC(2020, 0, 1);
 const MAX_SAFE_EPOCH_MS = 8.64e15;
 const SEAT_SET = new Set<string>(SEATS);
 const TABLE_SET = new Set<string>(ORCA_BOT_ITEMS_TABLES);
@@ -107,6 +108,29 @@ function safeIsoTime(value: unknown): string | null {
       : value;
     const ms = Date.parse(normalized);
     if (Number.isFinite(ms)) return new Date(ms).toISOString();
+  }
+  return null;
+}
+
+function safeWaitingAskTime(eventCreatedAt: unknown, rawAt: unknown): string | null {
+  const joined = safeIsoTime(eventCreatedAt);
+  if (joined) {
+    const ms = Date.parse(joined);
+    if (Number.isFinite(ms) && ms >= MIN_PLAUSIBLE_EPOCH_MS) return joined;
+  }
+  if (typeof rawAt === 'number') {
+    if (Number.isFinite(rawAt) && rawAt >= MIN_PLAUSIBLE_EPOCH_MS && rawAt <= MAX_SAFE_EPOCH_MS) {
+      return new Date(rawAt).toISOString();
+    }
+    return null;
+  }
+  if (typeof rawAt === 'string') {
+    if (/^\d+$/.test(rawAt.trim())) return null;
+    const parsed = safeIsoTime(rawAt);
+    if (parsed) {
+      const ms = Date.parse(parsed);
+      if (Number.isFinite(ms) && ms >= MIN_PLAUSIBLE_EPOCH_MS) return parsed;
+    }
   }
   return null;
 }
@@ -400,15 +424,23 @@ export async function scanBotItems(
     }
 
     // Read waiting ask counts and latest timestamps only (never read rules text).
+    // Note: in Orca's bot-items.sqlite, item_waiting_asks.at is an item_events.id integer FK.
     const waitingAsksMap = new Map<string, ItemWaitingSummary>();
     if (hasColumns(schema.tables, 'item_waiting_asks', ['item_uid', 'ask', 'at'])) {
-      const askRows = db
-        .prepare('SELECT "item_uid", "ask", "at" FROM "item_waiting_asks"')
-        .all() as { item_uid: unknown; ask: unknown; at: unknown }[];
+      const canJoinEvents = hasColumns(schema.tables, 'item_events', ['id', 'created_at']);
+      const askRows = (
+        canJoinEvents
+          ? db
+              .prepare(
+                'SELECT a."item_uid", a."ask", a."at", e."created_at" AS "event_created_at" FROM "item_waiting_asks" a LEFT JOIN "item_events" e ON e."id" = a."at"',
+              )
+              .all()
+          : db.prepare('SELECT "item_uid", "ask", "at" FROM "item_waiting_asks"').all()
+      ) as { item_uid: unknown; ask: unknown; at: unknown; event_created_at?: unknown }[];
       for (const r of askRows) {
         const uid = safeId(r.item_uid);
         if (!uid) continue;
-        const isoAt = safeIsoTime(r.at);
+        const isoAt = safeWaitingAskTime(r.event_created_at, r.at);
         const existing = waitingAsksMap.get(uid);
         if (!existing) {
           waitingAsksMap.set(uid, { count: 1, latestAt: isoAt });

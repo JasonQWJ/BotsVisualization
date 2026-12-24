@@ -102,6 +102,7 @@ const BASELINE_INTERVAL_MS = 5 * 60 * 1000;
 const HOST_METADATA_REFRESH_MS = 15_000;
 const HOST_METADATA_ACTIVE_REFRESH_MS = 5_000;
 const LIVE_REFRESH_DEBOUNCE_MS = 250;
+const LIVE_REFRESH_COOLDOWN_MS = 1000;
 const MAX_AGENT_WORKSPACES = 128;
 const HARD_MAX_AGENT_WORKSPACES = 256;
 const AGENTS_LIST_BATCH_SIZE = 6;
@@ -147,6 +148,10 @@ let recentHostWorkspaceIds = new Set<string>();
 let liveRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 let liveRefreshInFlight = false;
 let liveRefreshQueued = false;
+let fullRefreshInFlight = false;
+let fullRefreshQueued = false;
+let fullRefreshQueuedForcePublish = false;
+let lastFullRefreshAt = 0;
 let lastUiHeartbeatAt = 0;
 let hostBaseMetadataFields: Omit<
   HostMetadataSnapshot,
@@ -484,6 +489,59 @@ function scoreAndBudgetLinks(
   return kept;
 }
 
+const BOT_ITEM_SUPERSEDING_STATUS_SET = new Set([
+  'planned',
+  'working',
+  'in_progress',
+  'waiting',
+  'blocked',
+  'done',
+  'completed',
+  'canceled',
+  'cancelled',
+  'idle',
+  'failed',
+]);
+
+function isBotItemNeedsYouEvent(ev: EventRow): boolean {
+  if (ev.source !== 'bot_items') return false;
+  if (ev.type === 'needs_you') return true;
+  const p = ev.payload_redacted;
+  return (
+    p.state === 'waiting_human' ||
+    p.item_status === 'needs_you' ||
+    p.status === 'needs_you' ||
+    p.to_status === 'needs_you'
+  );
+}
+
+function isBotItemBlockedEvent(ev: EventRow): boolean {
+  if (ev.source !== 'bot_items') return false;
+  const p = ev.payload_redacted;
+  return (
+    p.state === 'blocked' ||
+    p.item_status === 'blocked' ||
+    p.status === 'blocked' ||
+    p.to_status === 'blocked'
+  );
+}
+
+function isBotItemStateTransition(ev: EventRow): boolean {
+  if (ev.source !== 'bot_items') return false;
+  if (ev.type === 'needs_you' || ev.type === 'done') return true;
+  const p = ev.payload_redacted;
+  if (typeof p.state === 'string' && p.state !== 'unknown') return true;
+  for (const field of [p.item_status, p.status, p.to_status]) {
+    if (
+      typeof field === 'string' &&
+      (field === 'needs_you' || field === 'needs-you' || BOT_ITEM_SUPERSEDING_STATUS_SET.has(field))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function packEvents(
   events: readonly EventRow[],
   keepMode: 'tail' | 'head',
@@ -539,9 +597,32 @@ function packEvents(
     }
   }
 
+  // Track the latest state transition per bot_items entity so Pass 1b/2 never resurrect
+  // superseded needs_you/decision or blocked events without their newer transition.
+  const latestBotItemTransitionIdx = new Map<string, number>();
+  for (let i = 0; i < events.length; i++) {
+    const ev = events[i];
+    if (ev.source !== 'bot_items') continue;
+    const itemId = ev.entity_json.item_id;
+    if (typeof itemId !== 'string' || !itemId) continue;
+    if (isBotItemStateTransition(ev)) {
+      latestBotItemTransitionIdx.set(itemId, i);
+    }
+  }
+  const isSupersededBotItemPriorityEvent = (idx: number): boolean => {
+    const ev = events[idx];
+    if (ev.source !== 'bot_items') return false;
+    const itemId = ev.entity_json.item_id;
+    if (typeof itemId !== 'string' || !itemId) return false;
+    const latestIdx = latestBotItemTransitionIdx.get(itemId);
+    if (latestIdx === undefined || latestIdx <= idx) return false;
+    return isBotItemNeedsYouEvent(ev) || isBotItemBlockedEvent(ev);
+  };
+
   // Pass 1b: retain newest decision, blocked, and gap milestones (up to 45% of budget).
   const cap1b = Math.max(usedBytes, Math.floor(budgetBytes * 0.45));
   for (let i = events.length - 1; i >= 0; i--) {
+    if (isSupersededBotItemPriorityEvent(i)) continue;
     const kind = events[i].event_kind;
     if (kind === 'decision' || kind === 'blocked' || kind === 'gap') {
       trySelect(i, cap1b);
@@ -551,6 +632,7 @@ function packEvents(
   // Pass 2: retain remaining classified milestones (up to 70% of budget).
   const cap2 = Math.max(usedBytes, Math.floor(budgetBytes * 0.7));
   for (let i = events.length - 1; i >= 0; i--) {
+    if (isSupersededBotItemPriorityEvent(i)) continue;
     const kind = events[i].event_kind;
     if (kind !== undefined && kind !== 'other') {
       trySelect(i, cap2);
@@ -1000,6 +1082,10 @@ function clearHostMetadataCache() {
   }
   liveRefreshInFlight = false;
   liveRefreshQueued = false;
+  fullRefreshInFlight = false;
+  fullRefreshQueued = false;
+  fullRefreshQueuedForcePublish = false;
+  lastFullRefreshAt = 0;
   lastHostMetadataAt = 0;
   lastHostMetadataSig = '';
   lastUiHeartbeatAt = 0;
@@ -2496,6 +2582,144 @@ async function scanOne(
   }
 }
 
+async function scanConfiguredSources(orca: Host, delay: number): Promise<void> {
+  if (stopping || !store) return;
+  let policy: AgyRootsPolicy | null = null;
+  let policyError = false;
+  try {
+    const runtimeCfg = loadRuntimeRootsConfig(privateDir);
+    policy = runtimeCfg
+      ? {
+          seatBaseDirs: runtimeCfg.agyAllowedRoots?.seatBaseDirs,
+          perSeatRoots: runtimeCfg.agyAllowedRoots?.perSeatRoots,
+          acpSessionsRoots: runtimeCfg.agyAllowedRoots?.acpSessionsRoots,
+          perSeatSessionIds: runtimeCfg.agyAllowedRoots?.perSeatSessionIds,
+          sessionDomainRoots: runtimeCfg.sessionDomainRoots,
+        }
+      : null;
+  } catch {
+    policyError = true;
+  }
+
+  const agyConfigs = new Map<AgySourceName, Record<string, unknown> | null>();
+  const agyConfigErrors = new Set<AgySourceName>();
+  const allProfileRoots: Partial<Record<SeatId, string[]>> = {};
+  const allProfileSessionIds: Partial<Record<SeatId, string[]>> = {};
+
+  if (!policyError) {
+    for (const name of AGY_SOURCES) {
+      try {
+        const cfg = readConfig(name);
+        agyConfigs.set(name, cfg);
+        if (cfg) {
+          const seat = name.slice(4) as SeatId;
+          const roots = profileAllowedRoots(cfg);
+          if (roots && roots.length > 0) allProfileRoots[seat] = roots;
+          const sids = profileSessionIds(cfg);
+          if (sids && sids.length > 0) allProfileSessionIds[seat] = sids;
+        }
+      } catch {
+        agyConfigErrors.add(name);
+      }
+    }
+  }
+
+  for (const name of ALL_SOURCES) {
+    if (stopping || !store) return;
+    if (policyError && name !== 'orchestration' && name !== 'bot_items') {
+      scheduler.failure(name);
+      health.set(name, {
+        id: name,
+        last_success_at: cp(name).last_success_at,
+        poll_ms: delay,
+        state: 'degraded',
+        message: '运行时根目录配置无效',
+      });
+      continue;
+    }
+    if (name.startsWith('agy-') && agyConfigErrors.has(name as AgySourceName)) {
+      scheduler.failure(name);
+      health.set(name, {
+        id: name,
+        last_success_at: cp(name).last_success_at,
+        poll_ms: delay,
+        state: 'degraded',
+        message: '配置或来源不可用',
+      });
+      continue;
+    }
+    try {
+      const prefetched = name.startsWith('agy-') ? agyConfigs.get(name as AgySourceName) : undefined;
+      await scanOne(name, delay, orca, policy, allProfileRoots, allProfileSessionIds, prefetched);
+    } catch {
+      scheduler.failure(name);
+      health.set(name, {
+        id: name,
+        last_success_at: cp(name).last_success_at,
+        poll_ms: delay,
+        state: 'degraded',
+        message: '配置或来源不可用',
+      });
+    }
+  }
+  maybeSaveBaseline();
+}
+
+function drainQueuedFullRefresh(orca: Host): void {
+  if (fullRefreshQueued && !stopping && store) {
+    const nextForce = fullRefreshQueuedForcePublish;
+    fullRefreshQueued = false;
+    fullRefreshQueuedForcePublish = false;
+    runCoalescedLiveRefresh(orca, { bypassCooldown: true, forcePublish: nextForce });
+  }
+}
+
+function runCoalescedLiveRefresh(
+  orca: Host,
+  opts: { bypassCooldown: boolean; forcePublish: boolean },
+): void {
+  if (stopping || !store) return;
+  const ts = Date.now();
+  if (!opts.bypassCooldown && lastFullRefreshAt > 0 && ts - lastFullRefreshAt < LIVE_REFRESH_COOLDOWN_MS) {
+    return;
+  }
+  if (fullRefreshInFlight) {
+    fullRefreshQueued = true;
+    if (opts.forcePublish) fullRefreshQueuedForcePublish = true;
+    return;
+  }
+  fullRefreshInFlight = true;
+  lastFullRefreshAt = ts;
+  const versionBefore = version;
+  void (async () => {
+    let metadataChanged = false;
+    try {
+      if (stopping || !store) return;
+      try {
+        metadataChanged = await refreshHostMetadata(orca, true);
+      } catch {}
+      if (stopping || !store) return;
+      const m = memory.evaluate(process.memoryUsage().rss);
+      const usage = process.cpuUsage();
+      const baseDelay = scheduler.interval(activity);
+      const delay = cpu.sample(usage.user + usage.system) || m !== 'ok' ? 30_000 : baseDelay;
+      if (m !== 'pause') {
+        await scanConfiguredSources(orca, delay);
+      }
+      if (!stopping && (opts.forcePublish || metadataChanged) && version === versionBefore) {
+        publish(orca);
+      }
+    } catch {
+      try {
+        orca.log('seat-observer: live refresh error; details suppressed');
+      } catch {}
+    } finally {
+      fullRefreshInFlight = false;
+      drainQueuedFullRefresh(orca);
+    }
+  })();
+}
+
 async function tick(orca: Host) {
   if (stopping || !store) return;
   let delay = scheduler.interval(activity);
@@ -2505,91 +2729,25 @@ async function tick(orca: Host) {
 
   try {
     saveHeartbeat();
-    try {
-      const metadataChanged = await refreshHostMetadata(orca);
-      if (stopping || !store) return;
-      if (metadataChanged) publish(orca);
-    } catch {}
-    if (stopping || !store) return;
-    if (m !== 'pause') {
-      let policy: AgyRootsPolicy | null = null;
-      let policyError = false;
+    if (fullRefreshInFlight) {
+      fullRefreshQueued = true;
+    } else {
+      fullRefreshInFlight = true;
+      lastFullRefreshAt = Date.now();
       try {
-        const runtimeCfg = loadRuntimeRootsConfig(privateDir);
-        policy = runtimeCfg
-          ? {
-              seatBaseDirs: runtimeCfg.agyAllowedRoots?.seatBaseDirs,
-              perSeatRoots: runtimeCfg.agyAllowedRoots?.perSeatRoots,
-              acpSessionsRoots: runtimeCfg.agyAllowedRoots?.acpSessionsRoots,
-              perSeatSessionIds: runtimeCfg.agyAllowedRoots?.perSeatSessionIds,
-              sessionDomainRoots: runtimeCfg.sessionDomainRoots,
-            }
-          : null;
-      } catch {
-        policyError = true;
-      }
-
-      const agyConfigs = new Map<AgySourceName, Record<string, unknown> | null>();
-      const agyConfigErrors = new Set<AgySourceName>();
-      const allProfileRoots: Partial<Record<SeatId, string[]>> = {};
-      const allProfileSessionIds: Partial<Record<SeatId, string[]>> = {};
-
-      if (!policyError) {
-        for (const name of AGY_SOURCES) {
-          try {
-            const cfg = readConfig(name);
-            agyConfigs.set(name, cfg);
-            if (cfg) {
-              const seat = name.slice(4) as SeatId;
-              const roots = profileAllowedRoots(cfg);
-              if (roots && roots.length > 0) allProfileRoots[seat] = roots;
-              const sids = profileSessionIds(cfg);
-              if (sids && sids.length > 0) allProfileSessionIds[seat] = sids;
-            }
-          } catch {
-            agyConfigErrors.add(name);
-          }
-        }
-      }
-
-      for (const name of ALL_SOURCES) {
-        if (policyError && name !== 'orchestration' && name !== 'bot_items') {
-          scheduler.failure(name);
-          health.set(name, {
-            id: name,
-            last_success_at: cp(name).last_success_at,
-            poll_ms: delay,
-            state: 'degraded',
-            message: '运行时根目录配置无效',
-          });
-          continue;
-        }
-        if (name.startsWith('agy-') && agyConfigErrors.has(name as AgySourceName)) {
-          scheduler.failure(name);
-          health.set(name, {
-            id: name,
-            last_success_at: cp(name).last_success_at,
-            poll_ms: delay,
-            state: 'degraded',
-            message: '配置或来源不可用',
-          });
-          continue;
-        }
         try {
-          const prefetched = name.startsWith('agy-') ? agyConfigs.get(name as AgySourceName) : undefined;
-          await scanOne(name, delay, orca, policy, allProfileRoots, allProfileSessionIds, prefetched);
-        } catch {
-          scheduler.failure(name);
-          health.set(name, {
-            id: name,
-            last_success_at: cp(name).last_success_at,
-            poll_ms: delay,
-            state: 'degraded',
-            message: '配置或来源不可用',
-          });
+          const metadataChanged = await refreshHostMetadata(orca);
+          if (stopping || !store) return;
+          if (metadataChanged) publish(orca);
+        } catch {}
+        if (stopping || !store) return;
+        if (m !== 'pause') {
+          await scanConfiguredSources(orca, delay);
         }
+      } finally {
+        fullRefreshInFlight = false;
+        drainQueuedFullRefresh(orca);
       }
-      maybeSaveBaseline();
     }
   } catch {
     try {
@@ -2650,7 +2808,12 @@ export default async function activate(orca: Host) {
     store.append([event], { ...previous, last_success_at: t }, true);
   }
   const pagination = createEventPaginationService();
-  orca.panels.handle('snapshot.get', (input?: SnapshotRequest) => toStrictJsonValue(snapshot(input)));
+  orca.panels.handle('snapshot.get', (input?: SnapshotRequest) => {
+    if (!input?.cursor && input?.after_seq === undefined) {
+      runCoalescedLiveRefresh(orca, { bypassCooldown: false, forcePublish: false });
+    }
+    return toStrictJsonValue(snapshot(input));
+  });
   orca.panels.handle('events.page', (input?: EventsPageRequest) => toStrictJsonValue(pagination.readIpcPage(input)));
   orca.panels.handle('ui.heartbeat', (input: { view?: string }) => {
     if (input?.view === 'editor' || input?.view === 'panel') {
@@ -2667,9 +2830,7 @@ export default async function activate(orca: Host) {
   );
   orca.commands.register('refresh', () => {
     publish(orca);
-    if (orca.host.has('agents.list')) {
-      scheduleFastLiveRefresh(orca, 0);
-    }
+    runCoalescedLiveRefresh(orca, { bypassCooldown: true, forcePublish: true });
     return toStrictJsonValue({ ok: true });
   });
   orca.events.on('agent.status.changed', p => {
