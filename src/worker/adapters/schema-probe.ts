@@ -8,6 +8,78 @@ export interface SchemaInfo {
   userVersion: number;
 }
 
+export interface ScopedTableSpec {
+  readonly required?: readonly string[];
+  readonly optional?: readonly string[];
+}
+
+export type SchemaMatchMode = 'scoped' | 'legacy_full';
+
+export interface ScopedSchemaVerification {
+  scopedFingerprint: string;
+  matchedMode: SchemaMatchMode;
+}
+
+const HEX64_RE = /^[a-f0-9]{64}$/;
+
+export function normalizeColumnType(type: string): string {
+  return type.trim().replace(/\s+/g, ' ').toUpperCase();
+}
+
+/**
+ * Computes a deterministic SHA-256 fingerprint over ONLY the allowlisted tables
+ * and columns (with normalized types) that an adapter actually consumes.
+ * Unrelated tables, views, or extra columns never affect this hash.
+ */
+export function computeScopedFingerprint(
+  tables: SchemaInfo['tables'],
+  allowlist: Record<string, ScopedTableSpec>,
+): string {
+  const scoped: Record<string, { name: string; type: string }[]> = {};
+  const sortedTableNames = Object.keys(allowlist).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  for (const tableName of sortedTableNames) {
+    const actualCols = tables[tableName];
+    if (!actualCols) continue;
+    const spec = allowlist[tableName];
+    const allowedCols = new Set<string>([...(spec.required ?? []), ...(spec.optional ?? [])]);
+    const matched = actualCols
+      .filter(c => allowedCols.has(c.name))
+      .map(c => ({ name: c.name, type: normalizeColumnType(c.type) }))
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    scoped[tableName] = matched;
+  }
+  return createHash('sha256').update(JSON.stringify(scoped)).digest('hex');
+}
+
+/**
+ * Validates that an approved profile fingerprint is a 64-hex pin matching either
+ * the adapter's scoped allowlist fingerprint or (for backwards compatibility with
+ * legacy profile JSONs) the full-DB fingerprint.
+ */
+export function verifyScopedSchema(
+  schema: SchemaInfo,
+  expectedFingerprint: string,
+  allowlist: Record<string, ScopedTableSpec>,
+): ScopedSchemaVerification {
+  const scopedFingerprint = computeScopedFingerprint(schema.tables, allowlist);
+  if (typeof expectedFingerprint !== 'string' || !HEX64_RE.test(expectedFingerprint)) {
+    throw Object.assign(new Error('schema 指纹不匹配'), {
+      code: 'SCHEMA_MISMATCH',
+      reasonCode: 'invalid_fingerprint',
+    });
+  }
+  if (expectedFingerprint === scopedFingerprint) {
+    return { scopedFingerprint, matchedMode: 'scoped' };
+  }
+  if (expectedFingerprint === schema.fingerprint) {
+    return { scopedFingerprint, matchedMode: 'legacy_full' };
+  }
+  throw Object.assign(new Error('schema 指纹不匹配'), {
+    code: 'SCHEMA_MISMATCH',
+    reasonCode: 'fingerprint_mismatch',
+  });
+}
+
 function ident(s: string) {
   return '"' + s.replaceAll('"', '""') + '"';
 }

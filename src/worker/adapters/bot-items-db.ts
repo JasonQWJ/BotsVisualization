@@ -8,7 +8,12 @@ import {
   type SeatId,
 } from '../../protocol';
 import { applyEventDisplayFields, sanitizeDisplayText, sanitizeProjectName } from '../domain/display';
-import { openReadOnly, probe } from './schema-probe';
+import {
+  openReadOnly,
+  probe,
+  verifyScopedSchema,
+  type ScopedTableSpec,
+} from './schema-probe';
 import { safeIdentifier, type Cursor } from './paged-sqlite';
 
 export const ORCA_BOT_ITEMS_TABLES = ['item_events', 'items'] as const;
@@ -85,6 +90,23 @@ const ITEMS_OPTIONAL_COLUMNS = [
   'snoozed_until',
   'assignee_kind',
 ] as const;
+
+export const ORCA_BOT_ITEMS_SCHEMA_ALLOWLIST: Record<string, ScopedTableSpec> = {
+  items: {
+    required: ['owner_bot_id', 'title', 'status', 'created_at', 'updated_at'],
+    optional: ['uid', 'id', ...ITEMS_OPTIONAL_COLUMNS],
+  },
+  item_events: {
+    required: ['id', 'item_uid', 'kind', 'created_at'],
+    optional: ['data'],
+  },
+  item_links: {
+    optional: ['item_uid', 'kind', 'ref', 'added_event'],
+  },
+  item_waiting_asks: {
+    optional: ['item_uid', 'ask', 'at'],
+  },
+};
 
 function sha256(input: string): string {
   return createHash('sha256').update(input).digest('hex');
@@ -293,17 +315,16 @@ export async function scanBotItems(
   const requestedTables = profile.tables ?? ORCA_BOT_ITEMS_TABLES;
   for (const t of requestedTables) {
     if (!TABLE_SET.has(t)) {
-      throw Object.assign(new Error('未批准的单据表'), { code: 'SCHEMA_MISMATCH' });
+      throw Object.assign(new Error('未批准的单据表'), {
+        code: 'SCHEMA_MISMATCH',
+        reasonCode: 'unapproved_table',
+      });
     }
   }
 
   const db = await openReadOnly(file, roots);
   try {
     const schema = probe(db);
-    if (schema.fingerprint !== profile.fingerprint) {
-      throw Object.assign(new Error('schema 指纹不匹配'), { code: 'SCHEMA_MISMATCH' });
-    }
-
     const itemsIdCol = hasColumns(schema.tables, 'items', ['uid'])
       ? 'uid'
       : hasColumns(schema.tables, 'items', ['id'])
@@ -321,14 +342,25 @@ export async function scanBotItems(
           'updated_at',
         ]))
     ) {
-      throw Object.assign(new Error('映射字段缺失'), { code: 'SCHEMA_MISMATCH' });
+      throw Object.assign(new Error('映射字段缺失'), {
+        code: 'SCHEMA_MISMATCH',
+        reasonCode: 'missing_required_column',
+      });
     }
     if (
       requestedTables.includes('item_events') &&
       !hasColumns(schema.tables, 'item_events', ['id', 'item_uid', 'kind', 'created_at'])
     ) {
-      throw Object.assign(new Error('映射字段缺失'), { code: 'SCHEMA_MISMATCH' });
+      throw Object.assign(new Error('映射字段缺失'), {
+        code: 'SCHEMA_MISMATCH',
+        reasonCode: 'missing_required_column',
+      });
     }
+    const { scopedFingerprint } = verifyScopedSchema(
+      schema,
+      profile.fingerprint,
+      ORCA_BOT_ITEMS_SCHEMA_ALLOWLIST,
+    );
 
     const at = new Date().toISOString();
     const prevTables: Partial<Record<BotItemsTableName, Cursor | null>> = isBotItemsCursor(cursor)
@@ -562,7 +594,7 @@ export async function scanBotItems(
             ? normalizeBotItemStatus(transition.toStatus)
             : null;
 
-          const key = sha256(JSON.stringify([profile.fingerprint, 'item_events', id, itemUid]));
+          const key = sha256(JSON.stringify([scopedFingerprint, 'item_events', id, itemUid]));
           const eventId = `bot_items:${key}`;
           const entities: Entities = {
             item_id: itemUid,
@@ -612,7 +644,7 @@ export async function scanBotItems(
               payload_redacted: payload,
               evidence_type: 'observed_snapshot',
               confidence: 'exact',
-              source_version: profile.fingerprint,
+              source_version: scopedFingerprint,
             },
             { taskTitle, ...(projectName ? { projectName } : {}) },
           );
@@ -710,7 +742,7 @@ export async function scanBotItems(
             row.wait_event !== null && row.wait_event !== undefined && Number(row.wait_event) > 0;
 
           const key = sha256(
-            JSON.stringify([profile.fingerprint, 'items', safeItemId, updatedAt, status]),
+            JSON.stringify([scopedFingerprint, 'items', safeItemId, updatedAt, status]),
           );
           const eventId = `bot_items:${key}`;
           const entities: Entities = {
@@ -764,7 +796,7 @@ export async function scanBotItems(
               payload_redacted: payload,
               evidence_type: 'observed_snapshot',
               confidence: 'exact',
-              source_version: profile.fingerprint,
+              source_version: scopedFingerprint,
             },
             { taskTitle, ...(projectName ? { projectName } : {}) },
           );
@@ -782,7 +814,7 @@ export async function scanBotItems(
     }
 
     return {
-      fingerprint: schema.fingerprint,
+      fingerprint: scopedFingerprint,
       events,
       links,
       reason: 'ok',

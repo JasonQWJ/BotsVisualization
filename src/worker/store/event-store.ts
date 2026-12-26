@@ -389,6 +389,73 @@ ON CONFLICT(link_id) DO UPDATE SET
       this.db.exec('COMMIT'); this.botHomeProjCache = null; if(this.pendingGap){try{unlinkSync(this.gapFile);}catch{ /* duplicate-safe marker will replay */ } this.pendingGap=null;} return {inserted,mode:status.mode};
     } catch(e) { this.db.exec('ROLLBACK'); throw e; }
   }
+  /**
+   * Persists `last_error_code` (and optionally opens a source gap) without modifying
+   * `generation`, `cursor_json`, `last_state_hash`, or `last_success_at`.
+   */
+  recordSourceError(
+    source: string,
+    errorCode: string,
+    options?: { openGap?: boolean; gapReason?: string; at?: string },
+  ): void {
+    const safeCode =
+      typeof errorCode === 'string' && /^[\w.:-]{1,64}$/.test(errorCode)
+        ? errorCode
+        : 'SCAN_ERROR';
+    const at =
+      options?.at && Number.isFinite(Date.parse(options.at))
+        ? options.at
+        : new Date().toISOString();
+    const openGap = options?.openGap === true;
+    const gapReason =
+      typeof options?.gapReason === 'string' &&
+      options.gapReason.length > 0 &&
+      options.gapReason.length <= 64
+        ? options.gapReason
+        : safeCode;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const existing = this.db
+        .prepare(
+          'SELECT open_gap_since, gap_reason FROM checkpoints_and_gaps WHERE source_instance = ?',
+        )
+        .get(source) as Record<string, unknown> | undefined;
+      if (existing) {
+        const nextOpenGapSince = openGap
+          ? (typeof existing.open_gap_since === 'string' ? existing.open_gap_since : at)
+          : (typeof existing.open_gap_since === 'string' ? existing.open_gap_since : null);
+        const nextGapReason = openGap
+          ? (typeof existing.gap_reason === 'string' && existing.gap_reason.length > 0
+              ? existing.gap_reason
+              : gapReason)
+          : (typeof existing.gap_reason === 'string' ? existing.gap_reason : null);
+        this.db
+          .prepare(
+            'UPDATE checkpoints_and_gaps SET last_error_code = ?, open_gap_since = ?, gap_reason = ? WHERE source_instance = ?',
+          )
+          .run(safeCode, nextOpenGapSince, nextGapReason, source);
+      } else {
+        this.db
+          .prepare(
+            'INSERT INTO checkpoints_and_gaps(source_instance,generation,cursor_json,last_state_hash,last_success_at,last_error_code,open_gap_since,gap_reason) VALUES (?,?,?,?,?,?,?,?)',
+          )
+          .run(
+            source,
+            0,
+            '{}',
+            null,
+            null,
+            safeCode,
+            openGap ? at : null,
+            openGap ? gapReason : null,
+          );
+      }
+      this.db.exec('COMMIT');
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+  }
   seqBounds(): { minSeq: number | null; maxSeq: number | null; prunedThroughSeq: number } {
     const bounds = this.db
       .prepare('SELECT MIN(seq) AS min_seq, MAX(seq) AS max_seq FROM events')

@@ -2,7 +2,12 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { SEATS, type Entities, type EventRow, type JsonValue, type LinkRow, type SeatId } from '../../protocol';
 import { agySessionHashDir } from '../security/runtime-roots';
-import { openReadOnly, probe } from './schema-probe';
+import {
+  openReadOnly,
+  probe,
+  verifyScopedSchema,
+  type ScopedTableSpec,
+} from './schema-probe';
 import { withPage, type BaseProfile, type Cursor } from './paged-sqlite';
 
 export const ORCA_SESSION_DOMAIN_TABLES = [
@@ -298,6 +303,27 @@ function mapWorkspaceProject(
   };
 }
 
+const REQUIRED_COLUMNS_BY_TABLE: Record<SessionDomainTableName, readonly string[]> = {
+  agent_session_records: ['session_id', 'record_json'],
+  journal_chat_state: ['session_id', 'workspace_id', 'epoch', 'last_sequence', 'last_activity_at'],
+  journal_events: ['session_id', 'epoch', 'sequence', 'saved_at'],
+};
+
+export const ORCA_SESSION_DOMAIN_SCHEMA_ALLOWLIST: Record<string, ScopedTableSpec> = {
+  agent_session_records: {
+    required: REQUIRED_COLUMNS_BY_TABLE.agent_session_records,
+  },
+  journal_chat_state: {
+    required: REQUIRED_COLUMNS_BY_TABLE.journal_chat_state,
+  },
+  journal_events: {
+    required: REQUIRED_COLUMNS_BY_TABLE.journal_events,
+  },
+  journal_items: {
+    optional: ['session_id', 'epoch', 'sequence', 'ordinal', 'lifecycle_state'],
+  },
+};
+
 export async function scanSessionDomainOrcaV1(
   file: string,
   roots: string[],
@@ -307,27 +333,29 @@ export async function scanSessionDomainOrcaV1(
   const requestedTables = profile.tables ?? ORCA_SESSION_DOMAIN_TABLES;
   for (const t of requestedTables) {
     if (!TABLE_SET.has(t)) {
-      throw Object.assign(new Error('未批准的会话域表'), { code: 'SCHEMA_MISMATCH' });
+      throw Object.assign(new Error('未批准的会话域表'), {
+        code: 'SCHEMA_MISMATCH',
+        reasonCode: 'unapproved_table',
+      });
     }
   }
 
   const db = await openReadOnly(file, roots);
   try {
     const schema = probe(db);
-    if (schema.fingerprint !== profile.fingerprint) {
-      throw Object.assign(new Error('schema 指纹不匹配'), { code: 'SCHEMA_MISMATCH' });
-    }
-
-    const requiredByTable: Record<SessionDomainTableName, readonly string[]> = {
-      agent_session_records: ['session_id', 'record_json'],
-      journal_chat_state: ['session_id', 'workspace_id', 'epoch', 'last_sequence', 'last_activity_at'],
-      journal_events: ['session_id', 'epoch', 'sequence', 'saved_at'],
-    };
     for (const tableName of requestedTables) {
-      if (!hasColumns(schema.tables, tableName, requiredByTable[tableName])) {
-        throw Object.assign(new Error('映射字段缺失'), { code: 'SCHEMA_MISMATCH' });
+      if (!hasColumns(schema.tables, tableName, REQUIRED_COLUMNS_BY_TABLE[tableName])) {
+        throw Object.assign(new Error('映射字段缺失'), {
+          code: 'SCHEMA_MISMATCH',
+          reasonCode: 'missing_required_column',
+        });
       }
     }
+    const { scopedFingerprint } = verifyScopedSchema(
+      schema,
+      profile.fingerprint,
+      ORCA_SESSION_DOMAIN_SCHEMA_ALLOWLIST,
+    );
 
     const hasJournalLifecycleBySession = hasColumns(schema.tables, 'journal_items', [
       'session_id',
@@ -498,7 +526,7 @@ export async function scanSessionDomainOrcaV1(
           }
 
           const key = sha256(
-            JSON.stringify([profile.fingerprint, 'agent_session_records', projected.sessionId, updatedAtMs]),
+            JSON.stringify([scopedFingerprint, 'agent_session_records', projected.sessionId, updatedAtMs]),
           );
           const eventId = `session:${key}`;
           const entities: Entities = {
@@ -576,7 +604,7 @@ export async function scanSessionDomainOrcaV1(
             payload_redacted: payload,
             evidence_type: 'observed_snapshot',
             confidence,
-            source_version: profile.fingerprint,
+            source_version: scopedFingerprint,
           };
           if (!tryPush(event, rowLinks)) {
             stoppedEarly = true;
@@ -640,7 +668,7 @@ export async function scanSessionDomainOrcaV1(
           }
 
           const key = sha256(
-            JSON.stringify([profile.fingerprint, 'journal_chat_state', sessionId, lastActivityAt, lastSeq]),
+            JSON.stringify([scopedFingerprint, 'journal_chat_state', sessionId, lastActivityAt, lastSeq]),
           );
           const event: EventRow = {
             event_id: `session:${key}`,
@@ -664,7 +692,7 @@ export async function scanSessionDomainOrcaV1(
             },
             evidence_type: 'observed_snapshot',
             confidence: 'exact',
-            source_version: profile.fingerprint,
+            source_version: scopedFingerprint,
           };
           if (!tryPush(event, [])) {
             stoppedEarly = true;
@@ -730,7 +758,7 @@ export async function scanSessionDomainOrcaV1(
           }
 
           const key = sha256(
-            JSON.stringify([profile.fingerprint, 'journal_events', sessionId, epoch, sequence]),
+            JSON.stringify([scopedFingerprint, 'journal_events', sessionId, epoch, sequence]),
           );
           const event: EventRow = {
             event_id: `session:${key}`,
@@ -749,7 +777,7 @@ export async function scanSessionDomainOrcaV1(
             },
             evidence_type: 'observed_snapshot',
             confidence: 'exact',
-            source_version: profile.fingerprint,
+            source_version: scopedFingerprint,
           };
           if (!tryPush(event, [])) {
             stoppedEarly = true;
@@ -764,7 +792,7 @@ export async function scanSessionDomainOrcaV1(
     }
 
     return {
-      fingerprint: schema.fingerprint,
+      fingerprint: scopedFingerprint,
       rows: events,
       events,
       links,

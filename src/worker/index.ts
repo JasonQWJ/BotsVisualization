@@ -172,7 +172,18 @@ const memory = new MemoryGuard();
 const cpu = new CpuGuard();
 const hostActivity = new HostActivityTracker();
 const gates = new Map<string, RecoveryGate>();
+const lastLoggedErrorSig = new Map<string, string>();
 const health = new Map<string, SourceHealth>();
+
+function safeErrorCode(err: unknown): string {
+  const code = (err as { code?: unknown } | null)?.code;
+  return typeof code === 'string' && /^[A-Z0-9_.-]{1,64}$/i.test(code) ? code : 'SCAN_ERROR';
+}
+
+function safeReasonCode(err: unknown): string | null {
+  const reason = (err as { reasonCode?: unknown } | null)?.reasonCode;
+  return typeof reason === 'string' && /^[a-z0-9_.-]{1,64}$/i.test(reason) ? reason : null;
+}
 
 function safeEnvDir(name: string): string | null {
   const value = process.env[name];
@@ -2497,6 +2508,8 @@ async function scanOne(
             evidence_ref: l.evidence_ref ? `g${generation}:${l.evidence_ref}` : null,
           }))
         : [];
+    const clearSchemaGap =
+      old.gap_reason === 'SCHEMA_MISMATCH' || old.last_error_code === 'SCHEMA_MISMATCH';
     const out = store.append(
       events,
       {
@@ -2505,6 +2518,7 @@ async function scanOne(
         cursor_json: { configHash, identity, cursor: result.nextCursor as any },
         last_success_at: now(),
         last_error_code: null,
+        ...(clearSchemaGap ? { open_gap_since: null, gap_reason: null } : {}),
       },
       false,
       relations,
@@ -2518,6 +2532,7 @@ async function scanOne(
     });
     if (out.mode === 'normal') {
       gate.accept();
+      lastLoggedErrorSig.delete(name);
       scheduler.success(name);
     }
     let itemProjectsChanged = false;
@@ -2560,8 +2575,19 @@ async function scanOne(
     }
     if (out.inserted || itemProjectsChanged) publish(orca);
   } catch (e) {
-    if ((e as { code?: string }).code === 'SCHEMA_MISMATCH') {
-      gate.reject(signature);
+    const errCode = safeErrorCode(e);
+    if (errCode === 'SCHEMA_MISMATCH') {
+      const newlyRejected = gate.reject(signature);
+      try {
+        store.recordSourceError(name, errCode, { openGap: true });
+      } catch {}
+      if (newlyRejected) {
+        const reason = safeReasonCode(e);
+        const detail = reason ? ` reason=${reason}` : '';
+        try {
+          orca.log(`seat-observer: source=${name} error=${errCode}${detail}`);
+        } catch {}
+      }
       health.set(name, {
         id: name,
         last_success_at: old.last_success_at,
@@ -2570,6 +2596,16 @@ async function scanOne(
         message: 'schema 指纹不匹配，等待配置或文件变化',
       });
     } else {
+      try {
+        store.recordSourceError(name, errCode);
+      } catch {}
+      const logSig = `${errCode}:${signature}`;
+      if (lastLoggedErrorSig.get(name) !== logSig) {
+        lastLoggedErrorSig.set(name, logSig);
+        try {
+          orca.log(`seat-observer: source=${name} error=${errCode}`);
+        } catch {}
+      }
       health.set(name, {
         id: name,
         last_success_at: old.last_success_at,

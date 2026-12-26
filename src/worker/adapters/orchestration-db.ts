@@ -9,7 +9,12 @@ import {
   type SeatId,
 } from '../../protocol';
 import { applyEventDisplayFields, sanitizeDisplayText } from '../domain/display';
-import { openReadOnly, probe } from './schema-probe';
+import {
+  openReadOnly,
+  probe,
+  verifyScopedSchema,
+  type ScopedTableSpec,
+} from './schema-probe';
 import { safeIdentifier, withPage, type BaseProfile, type Cursor } from './paged-sqlite';
 
 export const ORCA_ORCHESTRATION_TABLES = [
@@ -169,6 +174,35 @@ const REQUIRED_COLUMNS: Record<OrchestrationTableName, readonly string[]> = {
   ],
   worker_dock_facts: ['dispatch_id', 'source', 'home', 'state', 'changed_at', 'report_id', 'model'],
   tasks: ['id', 'run_id', 'parent_id', 'status', 'deps', 'created_at', 'completed_at'],
+};
+
+export const ORCA_ORCHESTRATION_SCHEMA_ALLOWLIST: Record<string, ScopedTableSpec> = {
+  messages: {
+    required: REQUIRED_COLUMNS.messages,
+    optional: ['subject'],
+  },
+  bot_requests: {
+    required: REQUIRED_COLUMNS.bot_requests,
+  },
+  dispatch_contexts: {
+    required: REQUIRED_COLUMNS.dispatch_contexts,
+  },
+  worker_dispatches: {
+    required: REQUIRED_COLUMNS.worker_dispatches,
+  },
+  worker_dock_facts: {
+    required: REQUIRED_COLUMNS.worker_dock_facts,
+  },
+  tasks: {
+    required: REQUIRED_COLUMNS.tasks,
+    optional: ['task_title', 'display_name'],
+  },
+  open_bot_requests: {
+    optional: ['message_id'],
+  },
+  bot_request_outcomes: {
+    optional: ['message_id', 'outcome', 'recorded_at'],
+  },
 };
 
 function safeId(value: unknown): string | undefined {
@@ -346,21 +380,29 @@ export async function scanOrchestrationOrcaV1(
   const requestedTables = profile.tables ?? ORCA_ORCHESTRATION_TABLES;
   for (const t of requestedTables) {
     if (!TABLE_SET.has(t)) {
-      throw Object.assign(new Error('未批准的编排表'), { code: 'SCHEMA_MISMATCH' });
+      throw Object.assign(new Error('未批准的编排表'), {
+        code: 'SCHEMA_MISMATCH',
+        reasonCode: 'unapproved_table',
+      });
     }
   }
 
   const db = await openReadOnly(file, roots);
   try {
     const schema = probe(db);
-    if (schema.fingerprint !== profile.fingerprint) {
-      throw Object.assign(new Error('schema 指纹不匹配'), { code: 'SCHEMA_MISMATCH' });
-    }
     for (const tableName of requestedTables) {
       if (!hasColumns(schema.tables, tableName, REQUIRED_COLUMNS[tableName])) {
-        throw Object.assign(new Error('映射字段缺失'), { code: 'SCHEMA_MISMATCH' });
+        throw Object.assign(new Error('映射字段缺失'), {
+          code: 'SCHEMA_MISMATCH',
+          reasonCode: 'missing_required_column',
+        });
       }
     }
+    const { scopedFingerprint } = verifyScopedSchema(
+      schema,
+      profile.fingerprint,
+      ORCA_ORCHESTRATION_SCHEMA_ALLOWLIST,
+    );
 
     const at = new Date().toISOString();
     const prevTables: Partial<Record<OrchestrationTableName, Cursor | null>> = isMultiTableCursor(cursor)
@@ -563,7 +605,7 @@ export async function scanOrchestrationOrcaV1(
             lastAccepted = { revision: seq, id };
             continue;
           }
-          const key = sha256(JSON.stringify([profile.fingerprint, 'messages', id, seq]));
+          const key = sha256(JSON.stringify([scopedFingerprint, 'messages', id, seq]));
           const eventId = `orchestration:${key}`;
           const fromSession = stripOrcaSessionPrefix(row.from_handle);
           const toSession = stripOrcaSessionPrefix(row.to_handle);
@@ -631,7 +673,7 @@ export async function scanOrchestrationOrcaV1(
               payload_redacted: payload,
               evidence_type: 'observed_snapshot',
               confidence: 'exact',
-              source_version: profile.fingerprint,
+              source_version: scopedFingerprint,
             },
             { taskTitle },
           );
@@ -674,7 +716,7 @@ export async function scanOrchestrationOrcaV1(
             lastAccepted = { revision: createdAt, id: messageId };
             continue;
           }
-          const key = sha256(JSON.stringify([profile.fingerprint, 'bot_requests', messageId, createdAt]));
+          const key = sha256(JSON.stringify([scopedFingerprint, 'bot_requests', messageId, createdAt]));
           const eventId = `orchestration:${key}`;
           const fromBotId = safeId(row.from_bot_id);
           const toBotId = safeId(row.to_bot_id);
@@ -803,7 +845,7 @@ export async function scanOrchestrationOrcaV1(
               payload_redacted: payload,
               evidence_type: 'observed_snapshot',
               confidence: 'exact',
-              source_version: profile.fingerprint,
+              source_version: scopedFingerprint,
             },
             { taskTitle },
           );
@@ -833,7 +875,7 @@ export async function scanOrchestrationOrcaV1(
         for (const row of rows) {
           const id = String(row.id);
           const createdAt = String(row.created_at);
-          const key = sha256(JSON.stringify([profile.fingerprint, 'dispatch_contexts', id, createdAt]));
+          const key = sha256(JSON.stringify([scopedFingerprint, 'dispatch_contexts', id, createdAt]));
           const eventId = `orchestration:${key}`;
           const taskId = safeId(row.task_id);
           const taskTitle = taskId ? (taskTitleMap.get(taskId) ?? null) : null;
@@ -893,7 +935,7 @@ export async function scanOrchestrationOrcaV1(
               payload_redacted: payload,
               evidence_type: 'observed_snapshot',
               confidence: 'exact',
-              source_version: profile.fingerprint,
+              source_version: scopedFingerprint,
             },
             { taskTitle },
           );
@@ -922,7 +964,7 @@ export async function scanOrchestrationOrcaV1(
         for (const row of rows) {
           const dispatchId = String(row.dispatch_id);
           const updatedAt = String(row.updated_at);
-          const key = sha256(JSON.stringify([profile.fingerprint, 'worker_dispatches', dispatchId, updatedAt]));
+          const key = sha256(JSON.stringify([scopedFingerprint, 'worker_dispatches', dispatchId, updatedAt]));
           const projectId = extractSafeWorktreeProjectId(row.worktree_id, profile.worktreeProjectMap);
           const taskId = dispatchTaskMap.get(dispatchId);
           const taskTitle = taskId ? (taskTitleMap.get(taskId) ?? null) : null;
@@ -950,7 +992,7 @@ export async function scanOrchestrationOrcaV1(
               },
               evidence_type: 'observed_snapshot',
               confidence: 'exact',
-              source_version: profile.fingerprint,
+              source_version: scopedFingerprint,
             },
             { taskTitle },
           );
@@ -979,7 +1021,7 @@ export async function scanOrchestrationOrcaV1(
         for (const row of rows) {
           const dispatchId = String(row.dispatch_id);
           const changedAt = Number(row.changed_at);
-          const key = sha256(JSON.stringify([profile.fingerprint, 'worker_dock_facts', dispatchId, changedAt]));
+          const key = sha256(JSON.stringify([scopedFingerprint, 'worker_dock_facts', dispatchId, changedAt]));
           const projectId = dispatchProjectMap.get(dispatchId);
           const taskId = dispatchTaskMap.get(dispatchId);
           const taskTitle = taskId ? (taskTitleMap.get(taskId) ?? null) : null;
@@ -1011,7 +1053,7 @@ export async function scanOrchestrationOrcaV1(
               },
               evidence_type: 'observed_snapshot',
               confidence: 'exact',
-              source_version: profile.fingerprint,
+              source_version: scopedFingerprint,
             },
             { taskTitle },
           );
@@ -1045,7 +1087,7 @@ export async function scanOrchestrationOrcaV1(
         for (const row of rows) {
           const id = String(row.id);
           const createdAt = String(row.created_at);
-          const key = sha256(JSON.stringify([profile.fingerprint, 'tasks', id, createdAt]));
+          const key = sha256(JSON.stringify([scopedFingerprint, 'tasks', id, createdAt]));
           const eventId = `orchestration:${key}`;
           const projectId = taskProjectMap.get(id);
           const state = normalizeOrcaState(row.status);
@@ -1105,7 +1147,7 @@ export async function scanOrchestrationOrcaV1(
               },
               evidence_type: 'observed_snapshot',
               confidence: 'exact',
-              source_version: profile.fingerprint,
+              source_version: scopedFingerprint,
             },
             { taskTitle },
           );
@@ -1122,7 +1164,7 @@ export async function scanOrchestrationOrcaV1(
     }
 
     return {
-      fingerprint: schema.fingerprint,
+      fingerprint: scopedFingerprint,
       events,
       links,
       reason: 'ok',
