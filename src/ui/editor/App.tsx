@@ -128,6 +128,8 @@ export function App() {
     loadMoreEvents,
     setServerProjectScope,
     dismissResetNotice,
+    jumpToBot,
+    sendToBot,
   } = useCockpit();
 
   const [viewMode, setViewMode] = useState<CanvasViewMode>('panorama');
@@ -144,6 +146,12 @@ export function App() {
   const [drawerTab, setDrawerTab] = useState<DrawerTabMode>('overview');
   const [measuredPaths, setMeasuredPaths] = useState<MeasuredConnector[]>([]);
   const [liveClockMs, setLiveClockMs] = useState<number>(() => Date.now());
+  const [actionBusy, setActionBusy] = useState<'jump' | 'send' | null>(null);
+  const [actionFeedback, setActionFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [actionDraft, setActionDraft] = useState('');
+  const [replyOpenId, setReplyOpenId] = useState<string | null>(null);
+  const [asideReplyDraft, setAsideReplyDraft] = useState('');
+  const [asideFeedback, setAsideFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   const canvasBodyRef = useRef<HTMLDivElement | null>(null);
   const cardRefs = useRef<Map<SeatId, HTMLElement>>(new Map());
@@ -621,6 +629,115 @@ export function App() {
   }, [node, selected, evidence, primaryGap, roleById]);
 
   const selectedRole = selectedSeatId ? (roleById.get(selectedSeatId) ?? null) : null;
+  const drawerActionSeat = selectedRole?.id ?? null;
+  const drawerActionSessionId =
+    (typeof subject.found?.entity_json?.session_id === 'string'
+      ? subject.found.entity_json.session_id
+      : typeof subject.evidence?.entity_json?.session_id === 'string'
+        ? subject.evidence.entity_json.session_id
+        : null) ?? null;
+  const drawerActionBotId =
+    (typeof subject.found?.entity_json?.bot_id === 'string'
+      ? subject.found.entity_json.bot_id
+      : typeof subject.evidence?.entity_json?.bot_id === 'string'
+        ? subject.evidence.entity_json.bot_id
+        : null) ?? null;
+  const drawerActionItemId =
+    (typeof subject.found?.entity_json?.item_id === 'string'
+      ? subject.found.entity_json.item_id
+      : typeof subject.evidence?.entity_json?.item_id === 'string'
+        ? subject.evidence.entity_json.item_id
+        : null) ?? null;
+
+  useEffect(() => {
+    setActionFeedback(null);
+    setActionDraft('');
+  }, [selected]);
+
+  const handleQuickJump = useCallback(
+    async (seatId: SeatId, sessionId?: string | null, botId?: string | null) => {
+      if (actionBusy) return;
+      setActionBusy('jump');
+      try {
+        const res = await jumpToBot({
+          seat: seatId,
+          ...(sessionId ? { session_id: sessionId } : {}),
+          ...(botId ? { bot_id: botId } : {}),
+        });
+        setAsideFeedback({ ok: res.ok, text: res.reason });
+      } finally {
+        setActionBusy(null);
+      }
+    },
+    [actionBusy, jumpToBot],
+  );
+
+  const handleDrawerJump = useCallback(async () => {
+    if (!drawerActionSeat || actionBusy) return;
+    setActionBusy('jump');
+    setActionFeedback(null);
+    try {
+      const res = await jumpToBot({
+        seat: drawerActionSeat,
+        ...(drawerActionSessionId ? { session_id: drawerActionSessionId } : {}),
+        ...(drawerActionBotId ? { bot_id: drawerActionBotId } : {}),
+      });
+      setActionFeedback({ ok: res.ok, text: res.reason });
+    } finally {
+      setActionBusy(null);
+    }
+  }, [drawerActionSeat, drawerActionSessionId, drawerActionBotId, actionBusy, jumpToBot]);
+
+  const handleDrawerSend = useCallback(async () => {
+    const body = actionDraft.trim();
+    if (!drawerActionSeat || !body || actionBusy) return;
+    setActionBusy('send');
+    setActionFeedback(null);
+    try {
+      const res = await sendToBot({
+        seat: drawerActionSeat,
+        message: body,
+        ...(drawerActionSessionId ? { session_id: drawerActionSessionId } : {}),
+        ...(drawerActionBotId ? { bot_id: drawerActionBotId } : {}),
+        ...(drawerActionItemId ? { item_id: drawerActionItemId } : {}),
+      });
+      setActionFeedback({ ok: res.ok, text: res.reason });
+      if (res.ok) setActionDraft('');
+    } finally {
+      setActionBusy(null);
+    }
+  }, [
+    drawerActionSeat,
+    drawerActionSessionId,
+    drawerActionBotId,
+    drawerActionItemId,
+    actionDraft,
+    actionBusy,
+    sendToBot,
+  ]);
+
+  const handleAsideReply = useCallback(
+    async (item: { seatId: SeatId; id: string }) => {
+      const body = asideReplyDraft.trim();
+      if (!body || actionBusy) return;
+      setActionBusy('send');
+      setAsideFeedback(null);
+      try {
+        const res = await sendToBot({
+          seat: item.seatId,
+          message: body,
+        });
+        setAsideFeedback({ ok: res.ok, text: res.reason });
+        if (res.ok) {
+          setAsideReplyDraft('');
+          setReplyOpenId(null);
+        }
+      } finally {
+        setActionBusy(null);
+      }
+    },
+    [asideReplyDraft, actionBusy, sendToBot],
+  );
   const selectedSeatTelemetry = selectedSeatId ? (seatTelemetryMap.get(selectedSeatId) ?? null) : null;
   const selectedEventTelemetry = useMemo(
     () => (evidence && !primaryGap ? extractEventTelemetry(evidence) : null),
@@ -1677,20 +1794,77 @@ export function App() {
                       <div className="decision-name" title={item.title}>{item.title}</div>
                       <p className="body-sub">{item.summary}</p>
                       <div className="action-row">
-                        <button
-                          type="button"
-                          className="text-action"
-                          onClick={() => setSelected(item.selectId)}
-                        >
-                          查看待办 →
-                        </button>
+                        <div className="action-row-links">
+                          <button
+                            type="button"
+                            className="text-action"
+                            onClick={() => setSelected(item.selectId)}
+                          >
+                            查看待办 →
+                          </button>
+                          <button
+                            type="button"
+                            className="text-action"
+                            data-testid={`attention-jump-${item.seatId}`}
+                            onClick={() => void handleQuickJump(item.seatId)}
+                          >
+                            ↗ 会话
+                          </button>
+                          <button
+                            type="button"
+                            className="text-action"
+                            data-testid={`attention-reply-toggle-${item.seatId}`}
+                            onClick={() => {
+                              setAsideFeedback(null);
+                              setReplyOpenId(prev => (prev === item.id ? null : item.id));
+                            }}
+                          >
+                            {replyOpenId === item.id ? '收起' : '回复'}
+                          </button>
+                        </div>
                         <span className="quiet-label">
                           {item.meta.roleName}
                           {item.timeLabel ? ` · ${item.timeLabel}` : ''}
                         </span>
                       </div>
+                      {replyOpenId === item.id && (
+                        <form
+                          className="inline-reply-form"
+                          data-testid={`attention-reply-form-${item.seatId}`}
+                          onSubmit={e => {
+                            e.preventDefault();
+                            void handleAsideReply(item);
+                          }}
+                        >
+                          <input
+                            type="text"
+                            className="action-input"
+                            data-testid={`attention-reply-input-${item.seatId}`}
+                            placeholder={`回复 ${item.meta.roleName}…`}
+                            maxLength={500}
+                            value={asideReplyDraft}
+                            onChange={e => setAsideReplyDraft(e.target.value)}
+                          />
+                          <button
+                            type="submit"
+                            className="action-submit-btn"
+                            data-testid={`attention-reply-send-${item.seatId}`}
+                            disabled={actionBusy === 'send' || !asideReplyDraft.trim()}
+                          >
+                            {actionBusy === 'send' ? '发送中…' : '发送'}
+                          </button>
+                        </form>
+                      )}
                     </div>
                   ))}
+                  {asideFeedback && (
+                    <p
+                      role="status"
+                      className={`action-feedback${asideFeedback.ok ? ' is-ok' : ' is-err'}`}
+                    >
+                      {asideFeedback.text}
+                    </p>
+                  )}
                 </div>
               )}
             </section>
@@ -2030,9 +2204,65 @@ export function App() {
                     {drawerContent.timeText && <span>{drawerContent.timeText}</span>}
                   </p>
                 </div>
-                <p className="drawer-honest-note" data-testid="drawer-honest-note">
-                  当前 Orca 插件接口暂不支持直接跳转会话
-                </p>
+                {drawerActionSeat ? (
+                  <div className="drawer-actions-box" data-testid="drawer-bot-actions">
+                    <div className="drawer-actions-head">
+                      <button
+                        type="button"
+                        className="action-jump-btn"
+                        data-testid="drawer-jump-btn"
+                        disabled={actionBusy === 'jump'}
+                        onClick={() => void handleDrawerJump()}
+                      >
+                        {actionBusy === 'jump'
+                          ? '正在跳转…'
+                          : `↗ 跳转到 ${getSeatMeta(drawerActionSeat).roleName} 会话`}
+                      </button>
+                    </div>
+                    <form
+                      className="drawer-send-form"
+                      data-testid="drawer-send-form"
+                      onSubmit={e => {
+                        e.preventDefault();
+                        void handleDrawerSend();
+                      }}
+                    >
+                      <input
+                        type="text"
+                        className="action-input"
+                        data-testid="drawer-send-input"
+                        placeholder={`发消息给 ${getSeatMeta(drawerActionSeat).roleName}…`}
+                        maxLength={500}
+                        value={actionDraft}
+                        onChange={e => setActionDraft(e.target.value)}
+                      />
+                      <button
+                        type="submit"
+                        className="action-submit-btn"
+                        data-testid="drawer-send-btn"
+                        disabled={actionBusy === 'send' || !actionDraft.trim()}
+                      >
+                        {actionBusy === 'send' ? '发送中…' : '发送'}
+                      </button>
+                    </form>
+                    {actionFeedback && (
+                      <p
+                        role="status"
+                        data-testid="drawer-action-feedback"
+                        className={`action-feedback${actionFeedback.ok ? ' is-ok' : ' is-err'}`}
+                      >
+                        {actionFeedback.text}
+                      </p>
+                    )}
+                    <p className="drawer-honest-note" data-testid="drawer-honest-note">
+                      通过本机 Orca CLI 跳转会话并发送消息（按席位映射解析目标）
+                    </p>
+                  </div>
+                ) : (
+                  <p className="drawer-honest-note" data-testid="drawer-honest-note">
+                    当前记录未关联到具体席位，无法直接跳转或回复。
+                  </p>
+                )}
               </div>
 
               {selectedRole && selectedRole.parallelItems.length > 1 && !primaryGap && (

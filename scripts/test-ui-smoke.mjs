@@ -936,7 +936,9 @@ try {
   await oaPage.getByTestId('role-open-worker-a').click();
   await oaPage.waitForSelector('[data-testid="detail-drawer"][open]');
   const honestNote=(await oaPage.getByTestId('drawer-honest-note').innerText()).trim();
-  assert.equal(honestNote,'当前 Orca 插件接口暂不支持直接跳转会话',`unexpected drawer honest note: ${honestNote}`);
+  assert.ok(honestNote.includes('通过本机 Orca CLI 跳转会话并发送消息'),`unexpected drawer honest note: ${honestNote}`);
+  assert.ok(await oaPage.getByTestId('drawer-jump-btn').isVisible(),'drawer jump button should be visible for seat drawer');
+  assert.ok(await oaPage.getByTestId('drawer-send-input').isVisible(),'drawer send input should be visible for seat drawer');
   await oaPage.getByTestId('drawer-close').click();
   await oaPage.waitForSelector('[data-testid="detail-drawer"]:not([open])',{state:'attached'});
 
