@@ -26,7 +26,11 @@ export interface EventsPageRequest { project_id?:string; cursor?:string|null; af
 export interface EventsPageResponse { events:EventRow[]; next_cursor:string|null; last_seq?:number|null; has_more:boolean; reset_required:boolean; }
 export interface HeartbeatRequest { view:'editor'|'panel'; active_task:boolean; }
 export interface OpenResult { opened:boolean; reason:string; }
-export interface IpcRequests { 'snapshot.get': {input:SnapshotRequest; output:Snapshot}; 'events.page': {input:EventsPageRequest; output:EventsPageResponse}; 'ui.heartbeat':{input:HeartbeatRequest; output:{ok:true}}; 'cockpit.open':{input:Record<string,never>;output:OpenResult}; }
+export interface BotJumpRequest { seat:SeatId; session_id?:string|null; bot_id?:string|null; }
+export interface BotJumpResult { ok:boolean; seat:SeatId; bot_name:string|null; chat_id:string|null; reason:string; code?:string; }
+export interface BotSendRequest { seat:SeatId; message:string; session_id?:string|null; bot_id?:string|null; item_id?:string|null; }
+export interface BotSendResult { ok:boolean; seat:SeatId; bot_name:string|null; reason:string; code?:string; fallback_chat_id?:string|null; }
+export interface IpcRequests { 'snapshot.get': {input:SnapshotRequest; output:Snapshot}; 'events.page': {input:EventsPageRequest; output:EventsPageResponse}; 'ui.heartbeat':{input:HeartbeatRequest; output:{ok:true}}; 'cockpit.open':{input:Record<string,never>;output:OpenResult}; 'bot.jump':{input:BotJumpRequest; output:BotJumpResult}; 'bot.send':{input:BotSendRequest; output:BotSendResult}; }
 export interface IpcPushes { 'snapshot.changed': {version:number}; }
 export const SNAPSHOT_LIMIT_BYTES=512*1024;
 export function stale(lastSuccess:string|null, pollMs:number, now=Date.now()):boolean { if(!lastSuccess || !Number.isFinite(Date.parse(lastSuccess))) return true; return now-Date.parse(lastSuccess)>Math.max(pollMs*3, 15_000); }

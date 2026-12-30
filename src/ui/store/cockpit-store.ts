@@ -1,5 +1,13 @@
 import { create } from 'zustand';
-import type { EventRow, IpcRequests, Snapshot } from '../../protocol';
+import type {
+  BotJumpRequest,
+  BotJumpResult,
+  BotSendRequest,
+  BotSendResult,
+  EventRow,
+  IpcRequests,
+  Snapshot,
+} from '../../protocol';
 
 interface OrcaBridge {
   document?: {
@@ -243,6 +251,8 @@ interface CockpitState {
   refresh: (opts?: RefreshOptions) => Promise<void>;
   loadMoreEvents: (opts?: LoadMoreOptions) => Promise<void>;
   open: () => Promise<string>;
+  jumpToBot: (input: BotJumpRequest) => Promise<BotJumpResult>;
+  sendToBot: (input: BotSendRequest) => Promise<BotSendResult>;
 }
 
 const mock =
@@ -725,6 +735,58 @@ export const useCockpit = create<CockpitState>((set, get) => ({
       ).reason;
     } catch {
       return '请在 Orca 中手动打开已批准的 .seatview 锚点文件。';
+    }
+  },
+  jumpToBot: async (input: BotJumpRequest) => {
+    if (!window.orca?.plugin?.request) {
+      return {
+        ok: false,
+        seat: input.seat,
+        bot_name: null,
+        chat_id: null,
+        reason: '当前为预览模式，请在 Orca 中点击跳转会话。',
+        code: 'preview_mode',
+      };
+    }
+    try {
+      return (await window.orca.plugin.request(
+        'bot.jump',
+        input,
+      )) as IpcRequests['bot.jump']['output'];
+    } catch {
+      return {
+        ok: false,
+        seat: input.seat,
+        bot_name: null,
+        chat_id: null,
+        reason: '暂时无法跳转该 Bot 会话，请确认 Orca 正在运行。',
+        code: 'ipc_error',
+      };
+    }
+  },
+  sendToBot: async (input: BotSendRequest) => {
+    if (!window.orca?.plugin?.request) {
+      return {
+        ok: false,
+        seat: input.seat,
+        bot_name: null,
+        reason: '当前为预览模式，请在 Orca 中发送消息。',
+        code: 'preview_mode',
+      };
+    }
+    try {
+      return (await window.orca.plugin.request(
+        'bot.send',
+        input,
+      )) as IpcRequests['bot.send']['output'];
+    } catch {
+      return {
+        ok: false,
+        seat: input.seat,
+        bot_name: null,
+        reason: '暂时无法发送消息，请稍后重试。',
+        code: 'ipc_error',
+      };
     }
   },
 }));

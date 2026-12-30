@@ -3,6 +3,13 @@ import path, { join } from 'node:path';
 import { existsSync, lstatSync, readFileSync, statSync } from 'node:fs';
 import { isDeniedPath, safeReadSqlitePath } from './security/allowlist-and-redact';
 import {
+  BotActionError,
+  executeOpenBotChat,
+  executeSendBotMessage,
+  resolveBotTarget,
+  validateActionMessage,
+} from './security/bot-actions';
+import {
   loadRuntimeRootsConfig,
   resolveAgyAllowedRoots,
   resolveSessionDomainRoots,
@@ -63,6 +70,10 @@ import {
   SEATS,
   SNAPSHOT_LIMIT_BYTES,
   assertSnapshotSize,
+  type BotJumpRequest,
+  type BotJumpResult,
+  type BotSendRequest,
+  type BotSendResult,
   type CheckpointRow,
   type EventRow,
   type EventsPageRequest,
@@ -2858,11 +2869,179 @@ export default async function activate(orca: Host) {
     }
     return toStrictJsonValue({ ok: true });
   });
+function buildBotIdBySeatMap(): Map<SeatId, string> {
+  const bySeat = new Map<SeatId, string>();
+  const conflicts = new Set<SeatId>();
+  const addFrom = (source: 'orchestration' | 'bot_items') => {
+    try {
+      const cfg = readConfig(source);
+      const map = cfg?.botSeatMap;
+      if (!isPlainObject(map)) return;
+      for (const [rawBotId, rawSeat] of Object.entries(map)) {
+        if (typeof rawSeat !== 'string' || !SEAT_SET.has(rawSeat)) continue;
+        const seat = rawSeat as SeatId;
+        const botId = rawBotId.trim().toLowerCase();
+        if (!botId || conflicts.has(seat)) continue;
+        const prev = bySeat.get(seat);
+        if (prev && prev !== botId) {
+          bySeat.delete(seat);
+          conflicts.add(seat);
+          continue;
+        }
+        bySeat.set(seat, botId);
+      }
+    } catch {
+      // Missing or invalid profile never blocks lookup.
+    }
+  };
+  addFrom('bot_items');
+  addFrom('orchestration');
+  return bySeat;
+}
+
+function buildLiveSessionMaps(): {
+  liveSessionIdsBySeat: Map<SeatId, string[]>;
+  liveChatHintsBySeat: Map<SeatId, string>;
+} {
+  const liveSessionIdsBySeat = new Map<SeatId, string[]>();
+  const liveChatHintsBySeat = new Map<SeatId, string>();
+  const records = hostMetadataCache.liveAgents ?? [];
+  const sorted = [...records].sort((a, b) => {
+    const aWorking = a.state === 'working' ? 1 : 0;
+    const bWorking = b.state === 'working' ? 1 : 0;
+    if (aWorking !== bWorking) return bWorking - aWorking;
+    return (Date.parse(b.observed_at) || 0) - (Date.parse(a.observed_at) || 0);
+  });
+  for (const rec of sorted) {
+    if (!rec.seat) continue;
+    const sid = rec.session_id ?? extractStructuredSessionIdFromPaneKey(rec.pane_key);
+    if (!sid) continue;
+    const list = liveSessionIdsBySeat.get(rec.seat) ?? [];
+    if (!list.includes(sid)) {
+      list.push(sid);
+      liveSessionIdsBySeat.set(rec.seat, list);
+    }
+    if (!liveChatHintsBySeat.has(rec.seat)) {
+      liveChatHintsBySeat.set(rec.seat, sid);
+    }
+  }
+  return { liveSessionIdsBySeat, liveChatHintsBySeat };
+}
+
+function readActionSeat(raw: unknown): SeatId | null {
+  return typeof raw === 'string' && SEAT_SET.has(raw) ? (raw as SeatId) : null;
+}
+
+function toSafeActionFailureCode(err: unknown): string {
+  return err instanceof BotActionError ? err.code : 'command_failed';
+}
+
+function toSafeActionFailureMessage(err: unknown, fallback: string): string {
+  return err instanceof BotActionError ? err.message : fallback;
+}
+
+/** Handles `bot.jump` by opening and focusing the seat's best matching Orca chat tab. */
+async function handleBotJump(input: BotJumpRequest | undefined): Promise<BotJumpResult> {
+  const seat = readActionSeat(input?.seat);
+  if (!seat) {
+    return {
+      ok: false,
+      seat: 'assistant',
+      bot_name: null,
+      chat_id: null,
+      reason: '无效的席位标识',
+      code: 'invalid_argument',
+    };
+  }
+  try {
+    const { liveSessionIdsBySeat, liveChatHintsBySeat } = buildLiveSessionMaps();
+    const target = await resolveBotTarget({
+      seat,
+      preferredSessionId: typeof input?.session_id === 'string' ? input.session_id : null,
+      preferredBotId: typeof input?.bot_id === 'string' ? input.bot_id : null,
+      botIdBySeat: buildBotIdBySeatMap(),
+      liveSessionIdsBySeat,
+      liveChatHintsBySeat,
+    });
+    const res = await executeOpenBotChat(target);
+    return {
+      ok: res.ok,
+      seat,
+      bot_name: res.botName,
+      chat_id: res.chatId,
+      reason: res.reason,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      seat,
+      bot_name: null,
+      chat_id: null,
+      reason: toSafeActionFailureMessage(err, '暂时无法跳转该 Bot 会话'),
+      code: toSafeActionFailureCode(err),
+    };
+  }
+}
+
+/** Handles `bot.send` by dispatching a validated message to the seat's active Orca chat session. */
+async function handleBotSend(input: BotSendRequest | undefined): Promise<BotSendResult> {
+  const seat = readActionSeat(input?.seat);
+  if (!seat) {
+    return {
+      ok: false,
+      seat: 'assistant',
+      bot_name: null,
+      reason: '无效的席位标识',
+      code: 'invalid_argument',
+    };
+  }
+  let targetFallbackChatId: string | null = null;
+  let targetBotName: string | null = null;
+  try {
+    validateActionMessage(typeof input?.message === 'string' ? input.message : '');
+    const { liveSessionIdsBySeat, liveChatHintsBySeat } = buildLiveSessionMaps();
+    const target = await resolveBotTarget({
+      seat,
+      preferredSessionId: typeof input?.session_id === 'string' ? input.session_id : null,
+      preferredBotId: typeof input?.bot_id === 'string' ? input.bot_id : null,
+      botIdBySeat: buildBotIdBySeatMap(),
+      liveSessionIdsBySeat,
+      liveChatHintsBySeat,
+    });
+    targetFallbackChatId = target.chatId;
+    targetBotName = target.botName;
+    const res = await executeSendBotMessage(seat, target, input?.message ?? '', {
+      itemId: typeof input?.item_id === 'string' ? input.item_id : null,
+    });
+    return {
+      ok: res.ok,
+      seat,
+      bot_name: res.botName,
+      reason: res.reason,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      seat,
+      bot_name: targetBotName,
+      reason: toSafeActionFailureMessage(err, '暂时无法发送消息到该 Bot 会话'),
+      code: toSafeActionFailureCode(err),
+      ...(targetFallbackChatId ? { fallback_chat_id: targetFallbackChatId } : {}),
+    };
+  }
+}
+
   orca.panels.handle('cockpit.open', () =>
     toStrictJsonValue({
       opened: false,
       reason: '未申请 workspace:write。请在 Orca 中手动打开用户批准的 .seatview 锚点文件。',
     }),
+  );
+  orca.panels.handle('bot.jump', async (input?: BotJumpRequest) =>
+    toStrictJsonValue(await handleBotJump(input)),
+  );
+  orca.panels.handle('bot.send', async (input?: BotSendRequest) =>
+    toStrictJsonValue(await handleBotSend(input)),
   );
   orca.commands.register('refresh', () => {
     publish(orca);

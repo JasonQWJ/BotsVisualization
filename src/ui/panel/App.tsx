@@ -15,8 +15,12 @@ import {
 } from '../human-display';
 
 export function App() {
-  const { snapshot, error, resetNotice, refreshing, lastRefreshedAt, open, refresh } = useCockpit();
+  const { snapshot, error, resetNotice, refreshing, lastRefreshedAt, open, refresh, jumpToBot, sendToBot } = useCockpit();
   const [notice, setNotice] = useState('');
+  const [actionBusySeat, setActionBusySeat] = useState<string | null>(null);
+  const [replyTargetId, setReplyTargetId] = useState<string | null>(null);
+  const [replyDraft, setReplyDraft] = useState('');
+  const [replyBusy, setReplyBusy] = useState(false);
 
   useEffect(() => {
     connect('panel');
@@ -121,6 +125,37 @@ export function App() {
     setNotice(await open());
   };
 
+  const handleJumpSeat = async (seatId: typeof roleModels[number]['id']) => {
+    if (actionBusySeat) return;
+    setActionBusySeat(seatId);
+    try {
+      const res = await jumpToBot({ seat: seatId });
+      setNotice(res.reason);
+    } finally {
+      setActionBusySeat(null);
+    }
+  };
+
+  const handleSendReply = async (item: typeof attentionItems[number]) => {
+    const body = replyDraft.trim();
+    if (!body || replyBusy) return;
+    setReplyBusy(true);
+    try {
+      const res = await sendToBot({
+        seat: item.seatId,
+        message: body,
+        item_id: item.title ? undefined : undefined,
+      });
+      setNotice(res.reason);
+      if (res.ok) {
+        setReplyDraft('');
+        setReplyTargetId(null);
+      }
+    } finally {
+      setReplyBusy(false);
+    }
+  };
+
   return (
     <main className="panel" data-testid="summary-panel">
       <div className="panel-kicker">
@@ -181,14 +216,65 @@ export function App() {
             <h2 className="panel-need-title">{primaryAttention.title}</h2>
             <div className="panel-need-foot">
               <span className="panel-need-meta">{primaryAttention.meta.roleName}</span>
-              <button
-                type="button"
-                className="text-action"
-                onClick={() => void handleOpenCockpit()}
-              >
-                在主区查看 →
-              </button>
+              <div className="panel-need-actions">
+                <button
+                  type="button"
+                  className="text-action"
+                  data-testid="panel-attention-jump"
+                  disabled={actionBusySeat === primaryAttention.seatId}
+                  onClick={() => void handleJumpSeat(primaryAttention.seatId)}
+                >
+                  跳转会话
+                </button>
+                <button
+                  type="button"
+                  className="text-action"
+                  data-testid="panel-attention-reply-toggle"
+                  onClick={() =>
+                    setReplyTargetId(prev =>
+                      prev === primaryAttention.id ? null : primaryAttention.id,
+                    )
+                  }
+                >
+                  {replyTargetId === primaryAttention.id ? '收起回复' : '回复'}
+                </button>
+                <button
+                  type="button"
+                  className="text-action"
+                  onClick={() => void handleOpenCockpit()}
+                >
+                  在主区查看 →
+                </button>
+              </div>
             </div>
+            {replyTargetId === primaryAttention.id && (
+              <form
+                className="panel-reply-form"
+                data-testid="panel-reply-form"
+                onSubmit={e => {
+                  e.preventDefault();
+                  void handleSendReply(primaryAttention);
+                }}
+              >
+                <input
+                  type="text"
+                  className="action-input"
+                  data-testid="panel-reply-input"
+                  placeholder={`回复 ${primaryAttention.meta.roleName}…`}
+                  maxLength={500}
+                  value={replyDraft}
+                  onChange={e => setReplyDraft(e.target.value)}
+                />
+                <button
+                  type="submit"
+                  className="action-submit-btn"
+                  data-testid="panel-reply-send"
+                  disabled={replyBusy || !replyDraft.trim()}
+                >
+                  {replyBusy ? '发送中…' : '发送'}
+                </button>
+              </form>
+            )}
           </>
         ) : (
           <div className="panel-need-calm">
@@ -272,10 +358,23 @@ export function App() {
                 )}
                 {usageLine && <span className="panel-role-usage">{usageLine}</span>}
               </div>
-              <span className={`status bucket-${r.primaryBucket}`}>
-                <i aria-hidden="true" />
-                {r.primaryStatusLabel}
-              </span>
+              <div className="panel-role-right">
+                <span className={`status bucket-${r.primaryBucket}`}>
+                  <i aria-hidden="true" />
+                  {r.primaryStatusLabel}
+                </span>
+                <button
+                  type="button"
+                  className="panel-jump-btn"
+                  data-testid={`panel-jump-${r.id}`}
+                  aria-label={`跳转到 ${r.meta.roleName} 会话`}
+                  title={`跳转到 ${r.meta.roleName} 会话`}
+                  disabled={actionBusySeat === r.id}
+                  onClick={() => void handleJumpSeat(r.id)}
+                >
+                  {actionBusySeat === r.id ? '跳转中…' : '↗ 会话'}
+                </button>
+              </div>
             </div>
           );
         })}

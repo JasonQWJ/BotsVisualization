@@ -2331,6 +2331,140 @@ dialog.drawer-dialog::backdrop {
   color: var(--muted) !important;
 }
 
+.drawer-actions-box {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid #242936;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.drawer-actions-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.action-jump-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  border: 1px solid #3f4b66;
+  background: #1b2232;
+  color: #dbe7ff;
+  border-radius: 7px;
+  padding: 5px 11px;
+  font-size: 12px;
+  font-weight: 560;
+}
+
+.action-jump-btn:hover:not(:disabled) {
+  background: #243047;
+  border-color: #6b84b8;
+}
+
+.drawer-send-form,
+.inline-reply-form,
+.panel-reply-form {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  min-inline-size: 0;
+}
+
+.inline-reply-form,
+.panel-reply-form {
+  margin-top: 6px;
+}
+
+.action-input {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+  border: 1px solid #2f3545;
+  background: #0f131b;
+  color: var(--text);
+  border-radius: 7px;
+  padding: 5px 9px;
+  font-size: 12px;
+}
+
+.action-input:focus-visible {
+  outline: 2px solid #a9c5ff;
+  outline-offset: 1px;
+}
+
+.action-submit-btn {
+  flex: 0 0 auto;
+  border: 1px solid #3f5c52;
+  background: #183029;
+  color: #a9f0d4;
+  border-radius: 7px;
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 560;
+  white-space: nowrap;
+}
+
+.action-submit-btn:hover:not(:disabled) {
+  background: #214338;
+  border-color: #548a76;
+}
+
+.action-feedback {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.action-feedback.is-ok {
+  color: var(--green);
+}
+
+.action-feedback.is-err {
+  color: var(--danger);
+}
+
+.action-row-links {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.panel-need-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.panel-role-right {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.panel-jump-btn {
+  border: 1px solid #2e3444;
+  background: #171b24;
+  color: #bfd0ee;
+  border-radius: 6px;
+  padding: 1px 6px;
+  font-size: 10px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.panel-jump-btn:hover:not(:disabled) {
+  background: #222938;
+  border-color: #556891;
+  color: #e4ecff;
+}
+
 .drawer-parallel-list {
   list-style: none;
   padding: 0;
